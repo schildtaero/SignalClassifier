@@ -508,7 +508,8 @@ def _nested_jobs(jobs, config, progress, axis, runner):
             "benchmark_policy": "experiment_workers_quiescent", "external_host_load_verified": False}}
 
 
-def execute_jobs(jobs, config, progress=None, *, axis="topologies", fail_fast=False, _runner=None, _resources=None):
+def execute_jobs(jobs, config, progress=None, *, axis="topologies", fail_fast=False, _runner=None, _resources=None,
+                 _watchdog_factory=None):
     """Run ordered jobs in bounded spawn processes; preserve partial failures.
 
     Jobs: {id, config, output_dir, kwargs?, topology_id?, trial?, deadline?}.
@@ -531,6 +532,11 @@ def execute_jobs(jobs, config, progress=None, *, axis="topologies", fail_fast=Fa
             raise ValueError("Job-IDs und Ausgabeordner müssen innerhalb einer Ausführung eindeutig sein")
         if value.get("deadline") is not None and (isinstance(value["deadline"], bool) or not isinstance(value["deadline"], (int, float)) or not math.isfinite(value["deadline"])):
             raise ValueError("Jobdeadline muss eine endliche monotonic-Zeit sein")
+        if "stall_watchdog" in value and type(value["stall_watchdog"]) is not bool:
+            raise ValueError("stall_watchdog muss boolesch sein")
+        expected = value.get("expected_step_seconds")
+        if expected is not None and (isinstance(expected, bool) or not isinstance(expected, (int, float)) or not math.isfinite(expected) or expected < 0):
+            raise ValueError("expected_step_seconds muss eine nichtnegative endliche Zeit sein")
         identifiers.add(identifier)
         directories.add(directory)
         normalized.append({**value, "id": identifier, "output_dir": str(directory)})
@@ -567,7 +573,8 @@ def execute_jobs(jobs, config, progress=None, *, axis="topologies", fail_fast=Fa
                 "completed_jobs": sum(result is not None for result in outcomes), "total_jobs": len(jobs),
                 "workers": [{"job_index": index, "topology_id": jobs[index].get("topology_id") or jobs[index]["config"].get("topology_id"),
                              "trial": jobs[index].get("trial"), "phase": worker["phase"], "status": "running",
-                             "progress": fractions[index], "pid": worker["process"].pid, "device": worker["job_device"]}
+                             "progress": fractions[index], "pid": worker["process"].pid, "device": worker["job_device"],
+                             "watchdog": worker["watchdog"].snapshot() if worker.get("watchdog") else None}
                             for index, worker in active.items()]}
 
     def emit(update=None):
@@ -580,6 +587,8 @@ def execute_jobs(jobs, config, progress=None, *, axis="topologies", fail_fast=Fa
         index = worker["index"]
         if index is None or outcomes[index] is not None:
             return
+        if worker.get("deadline_triggered") is not None and message["status"] in {"cancelled", "failed"}:
+            message = {**message, "status": "timed_out", "error": worker.get("failure_error") or "Job nach Zeitbudget beendet"}
         result = {"id": jobs[index]["id"], "index": index, "status": message["status"],
                   "error": message.get("error"), "elapsed_seconds": message.get("elapsed_seconds", time.monotonic() - worker["job_started"]),
                   "pid": worker["process"].pid, "device": worker["job_device"],
@@ -621,6 +630,12 @@ def execute_jobs(jobs, config, progress=None, *, axis="topologies", fail_fast=Fa
         worker.update(index=index, job_device=device, phase="starting" if not worker["ready"] else "compute",
                       job_started=time.monotonic(), deadline_triggered=None, cancel_triggered=None, traceback=None)
         active[index] = worker
+        worker["progress_signature"] = {"stage": "initializing"}
+        if jobs[index].get("stall_watchdog"):
+            from .campaign_status import StepWatchdog
+            worker["watchdog"] = (_watchdog_factory or StepWatchdog)(jobs[index].get("expected_step_seconds"))
+        else:
+            worker["watchdog"] = None
         if worker["ready"]:
             dispatch(worker)
         plan["peak_active_workers"] = max(plan["peak_active_workers"], len(active))
@@ -752,6 +767,8 @@ def execute_jobs(jobs, config, progress=None, *, axis="topologies", fail_fast=Fa
                         message = None
                     if message:
                         kind, index = message["kind"], worker["index"]
+                        if worker.get("watchdog"):
+                            worker["watchdog"].heartbeat()
                         if kind == "ready":
                             worker.update(ready=True, startup_seconds=time.monotonic() - worker["created"])
                             plan["worker_startups"].append({"pid": worker["process"].pid, "device": worker["resource_device"],
@@ -765,10 +782,18 @@ def execute_jobs(jobs, config, progress=None, *, axis="topologies", fail_fast=Fa
                             if isinstance(fraction, (int, float)) and math.isfinite(fraction):
                                 fractions[index] = max(fractions[index], min(1., max(0., fraction)))
                             worker["phase"] = update.get("stage", "compute")
+                            if worker.get("watchdog"):
+                                worker["progress_signature"] = {key: update.get(key) for key in
+                                    ("stage", "epoch", "trial", "combination", "progress", "completed_trials")}
+                                worker["watchdog"].observe(worker["progress_signature"])
                             emit({**update, "job_index": index, "topology_id": jobs[index].get("topology_id") or jobs[index]["config"].get("topology_id"),
                                   "trial": jobs[index].get("trial")})
                         elif kind == "phase":
                             worker["phase"] = message["phase"]
+                            if worker.get("watchdog"):
+                                worker["watchdog"].observe(worker["progress_signature"],
+                                    waiting_reason=message["phase"] if message["phase"] in
+                                    ("waiting_for_training_slot", "paused_for_cpu_benchmark", "waiting_for_cpu_benchmark") else None)
                         elif kind == "result":
                             finish(worker, message)
                         elif kind in ("traceback", "startup_error"):
@@ -778,6 +803,10 @@ def execute_jobs(jobs, config, progress=None, *, axis="topologies", fail_fast=Fa
                 for slot, worker in list(pool.items()):
                     process, index = worker["process"], worker["index"]
                     deadline = jobs[index].get("deadline") if index is not None else None
+                    if index is not None and worker.get("watchdog") and worker["watchdog"].timed_out():
+                        worker["cancel"].set()
+                        worker["deadline_triggered"] = worker["deadline_triggered"] or time.monotonic()
+                        worker["failure_error"] = "Schritt ohne fachlichen Fortschritt: mindestens zwei Stunden beziehungsweise vierfache erwartete Dauer überschritten"
                     if deadline is not None and time.monotonic() >= deadline:
                         worker["cancel"].set()
                         worker["deadline_triggered"] = worker["deadline_triggered"] or time.monotonic()
@@ -799,7 +828,7 @@ def execute_jobs(jobs, config, progress=None, *, axis="topologies", fail_fast=Fa
                             timed_out = worker.get("deadline_triggered") is not None
                             cancelled = worker.get("cancel_triggered") is not None
                             finish(worker, {"status": "timed_out" if timed_out else "cancelled" if cancelled else "failed",
-                                            "error": "Job nach Zeitbudget beendet" if timed_out else "Job abgebrochen" if cancelled else
+                                            "error": worker.get("failure_error") or "Job nach Zeitbudget beendet" if timed_out else "Job abgebrochen" if cancelled else
                                                      worker.get("failure_error") or f"Worker unerwartet beendet (Exitcode {process.exitcode})"})
                         states[slot] = 0
                         worker["pipe"].close()

@@ -7,11 +7,23 @@
     status: {},
     settings: {},
     recordings: [],
+    recordingsLoaded: false,
     emitters: [],
     topologies: [],
+    topologiesLoaded: false,
     experiments: [],
     models: [],
     drones: [],
+    campaigns: [],
+    campaignsLoaded: false,
+    campaignOmitted: 0,
+    campaignLoading: false,
+    campaignStarting: false,
+    campaignActions: new Set(),
+    selectedCampaign: null,
+    campaignDetail: null,
+    campaignDetailSequence: 0,
+    campaignStream: { source: null, generation: 0, url: null, snapshotURL: null, connected: false, mode: "idle", instance: null, sequence: null, failures: 0, lastContactMs: null, snapshotAge: null, controllerStale: true, serviceHeartbeatAt: null, controllerHeartbeatAt: null, lastProgressAt: null, error: null, reconnectTimer: null, fallbackTimer: null, watchdog: null },
     selectedExperiment: null,
     selectedTopology: null,
     topologySelectionInitialized: false,
@@ -94,6 +106,7 @@
       "Experimente & Auswertung",
       "Annahmen prüfen. Robustheit messen. Ergebnisse reproduzieren.",
     ],
+    automatik: ["Automatik & Kampagnen", "Gesamte Bibliothek prüfen. Modelle vergleichen. Die besten Kandidaten optimieren."],
     modelle: [
       "Modelle & Transfer",
       "Auf der Workstation trainieren. Auf dem Laptop einsetzen.",
@@ -359,6 +372,7 @@
       topologien: ["plus", "Eigene Topologie"],
       experimente: ["flask", "Experiment konfigurieren"],
       modelle: ["upload", "Modell importieren"],
+      automatik: ["refresh", "Status aktualisieren"],
       drohnen: ["drone", "Telemetrie verbinden"],
     };
     $("#heading-action").replaceChildren(
@@ -381,6 +395,7 @@
           loadPublicationStatus(),
         ]);
       }
+      if (view === "automatik") { await Promise.all([loadCampaigns(), loadPublicationStatus()]); updateCampaignPublicationControls(); renderCampaignTransport(); renderCampaignList(); }
       if (view === "modelle") await loadModels();
       if (view === "drohnen") {
         await loadDrones();
@@ -388,6 +403,7 @@
         setTimeout(() => state.map?.invalidateSize(), 40);
       }
       if (view === "empfang") {
+        if (!state.recordingsLoaded) await loadRecordings();
         drawSpectrum();
         drawWaterfall();
       }
@@ -2636,6 +2652,7 @@
   }
   async function loadRecordings() {
     state.recordings = itemArray(await api("/api/recordings"), "recordings");
+    state.recordingsLoaded = true;
     renderRecordings();
   }
   function visibleRecordings() {
@@ -3459,6 +3476,7 @@
     const previous = new Set(selectedTopologyIds());
     const needsDefault = !state.topologySelectionInitialized;
     state.topologies = itemArray(await api("/api/topologies"), "topologies");
+    state.topologiesLoaded = true;
     renderTopologies();
     if (needsDefault && previous.size === 0) {
       const reference =
@@ -3591,7 +3609,7 @@
   async function loadExperiments() {
     state.experiments = itemArray(await api("/api/experiments"), "experiments");
     renderExperiments();
-    if (!state.selectedExperiment && state.experiments.length) {
+    if (state.view === "experimente" && !state.selectedExperiment && state.experiments.length) {
       const finished = state.experiments.find((e) =>
         ["completed", "finished", "done"].includes(e.status),
       );
@@ -9570,7 +9588,1177 @@
     control.disabled = form.elements.source.value !== "recordings" || !form.elements.allow_same_session.checked;
     if (control.disabled) control.checked = false;
   }
+  function campaignConfig(values) {
+    const integer = (raw, fallback, min, max, label) => {
+      const value = raw === undefined ? fallback : Number(raw);
+      if (
+        raw === null ||
+        raw === "" ||
+        typeof raw === "boolean" ||
+        !Number.isInteger(value) ||
+        value < min ||
+        value > max
+      )
+        throw new Error(
+          `${label}: Ganzzahl zwischen ${min} und ${max} eingeben.`,
+        );
+      return value;
+    };
+    const allow =
+      values.allow_same_session === undefined ? true : values.allow_same_session;
+    if (typeof allow !== "boolean")
+      throw new Error("Die Sitzungszustimmung muss boolesch sein.");
+    const device = values.device === undefined ? "auto" : values.device;
+    if (!["auto", "cpu", "cuda"].includes(device))
+      throw new Error("Ungültiges Rechengerät für die Kampagne.");
+    const rawLengths =
+      values.segment_lengths === undefined
+        ? [512, 1024, 2048, 4096]
+        : values.segment_lengths;
+    const lengths = Array.isArray(rawLengths)
+      ? rawLengths
+      : String(rawLengths)
+          .split(/[,;\s]+/)
+          .filter(Boolean)
+          .map(Number);
+    if (
+      !lengths.length ||
+      lengths.length > 8 ||
+      lengths.some(
+        (value) =>
+          typeof value !== "number" ||
+          !Number.isInteger(value) ||
+          value < 256 ||
+          value > 65536,
+      )
+    )
+      throw new Error(
+        "1–8 Segmentlängen zwischen 256 und 65.536 Samples eingeben.",
+      );
+    const publication =
+      values.github_publication === undefined
+        ? {
+            enabled: true,
+            repository: "schildtaero/SignalClassifier",
+            branch: "experiment-results",
+          }
+        : values.github_publication;
+    return {
+      allow_same_session: allow,
+      seed: integer(values.seed, 42, 0, 2147483647, "Seed"),
+      optimization_top_k: integer(
+        values.optimization_top_k,
+        10,
+        1,
+        10,
+        "Beste Kandidaten",
+      ),
+      optimization_trials: integer(
+        values.optimization_trials,
+        30,
+        1,
+        50,
+        "Suchversuche je Topologie",
+      ),
+      device,
+      segment_lengths: [...new Set(lengths)],
+      github_publication: normalizeGithubPublication(publication),
+    };
+  }
+  function campaignStatusLabel(status) {
+    return (
+      {
+        queued: "Eingeplant",
+        running: "In Bearbeitung",
+        cancelling: "Abbruch angefordert",
+        stopping: "Wird angehalten",
+        cancelled: "Abgebrochen",
+        interrupted: "Unterbrochen",
+        failed: "Fehlgeschlagen",
+        timed_out: "Zeitbudget überschritten",
+        excluded: "Ausgeschlossen",
+        skipped: "Übersprungen",
+        completed: "Abgeschlossen",
+        completed_with_errors: "Mit Ausfällen abgeschlossen",
+        completed_with_warnings: "Mit Hinweisen abgeschlossen",
+        partial: "Mit Teilresultaten beendet",
+        resuming: "Wird fortgesetzt",
+      }[status] || text(status, "Status unbekannt")
+    );
+  }
+  function campaignPhaseLabel(phase) {
+    return (
+      {
+        queued: "Warteschlange",
+        initializing: "Controller starten",
+        candidate: "Topologien vergleichen",
+        optimization_trial: "Suchversuche ausführen",
+        final_test: "Abschließenden Test durchführen",
+        complete: "Abgeschlossen",
+        planning: "Planung",
+        preparing: "Daten vorbereiten",
+        inventory: "Bibliothek erfassen",
+        preflight: "Daten und Grenzen prüfen",
+        profiles: "Datenprofile prüfen",
+        profiling: "Datenprofile prüfen",
+        screening: "Topologien vergleichen",
+        baseline: "Topologien vergleichen",
+        comparison: "Topologien vergleichen",
+        optimizing: "Beste Kandidaten optimieren",
+        optimization: "Beste Kandidaten optimieren",
+        optimize: "Beste Kandidaten optimieren",
+        training: "Training",
+        benchmark: "CPU-Laufzeit messen",
+        ranking: "Modelle bewerten",
+        registration: "Modelle speichern",
+        publishing: "Paper-Daten veröffentlichen",
+        publication: "Paper-Daten veröffentlichen",
+        completed: "Abgeschlossen",
+        cancelled: "Abgebrochen",
+      }[phase] || text(phase, "Phase noch offen")
+    );
+  }
+  function campaignActive(row) {
+    return (
+      row?.busy === true ||
+      [
+        "queued",
+        "running",
+        "cancelling",
+        "stopping",
+        "resuming",
+        "publishing",
+      ].includes(row?.status)
+    );
+  }
+  function campaignTerminal(row) {
+    return [
+      "completed",
+      "completed_with_errors",
+      "completed_with_warnings",
+      "partial",
+      "failed",
+      "cancelled",
+      "interrupted",
+    ].includes(row?.status);
+  }
+  function campaignEta(eta) {
+    if (
+      eta?.available !== true ||
+      typeof eta.lower_seconds !== "number" ||
+      typeof eta.upper_seconds !== "number" ||
+      !Number.isFinite(eta.lower_seconds) ||
+      !Number.isFinite(eta.upper_seconds) ||
+      eta.lower_seconds < 0 ||
+      eta.upper_seconds < eta.lower_seconds
+    )
+      return {
+        available: false,
+        text: "Restzeit noch unbekannt",
+        basis: "Noch nicht genügend vergleichbare Messungen.",
+      };
+    return {
+      available: true,
+      text: `${duration(eta.lower_seconds)} – ${duration(eta.upper_seconds)}`,
+      basis: text(
+        eta.basis,
+        "Schätzung aus bisherigen Kampagnenschritten; keine feste Zusage.",
+      ),
+    };
+  }
+  function campaignSummary(row) {
+    if (!row || typeof row.id !== "string" || !row.id) return null;
+    const result = {};
+    for (const key of [
+      "id",
+      "name",
+      "status",
+      "phase",
+      "profile_id",
+      "topology_id",
+      "trial",
+      "counts",
+      "progress",
+      "last_progress_at",
+      "controller_heartbeat_at",
+      "eta",
+      "publication",
+      "status_age_seconds",
+      "warnings_count",
+      "created_at",
+      "updated_at",
+      "finished_at",
+      "error",
+      "reason_code",
+      "busy",
+      "resumable",
+      "can_resume",
+    ])
+      if (row[key] !== undefined) result[key] = row[key];
+    return result;
+  }
+  function mergeCampaignSummaries(previous, incoming, keepExisting = false) {
+    const byId = new Map(
+      arr(previous)
+        .map(campaignSummary)
+        .filter(Boolean)
+        .map((row) => [row.id, row]),
+    );
+    for (const row of arr(incoming).map(campaignSummary).filter(Boolean))
+      if (!keepExisting || !byId.has(row.id))
+        byId.set(row.id, { ...(byId.get(row.id) || {}), ...row });
+    return [...byId.values()].sort(
+      (a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0),
+    );
+  }
+  function campaignStatusFrame(value, previousInstance, previousSequence) {
+    if (
+      !value ||
+      value.schema_version !== 1 ||
+      typeof value.service_instance_id !== "string" ||
+      !value.service_instance_id ||
+      !Number.isInteger(value.service_sequence) ||
+      value.service_sequence < 0 ||
+      !Array.isArray(value.snapshot?.campaigns)
+    )
+      return null;
+    if (
+      value.service_instance_id === previousInstance &&
+      Number.isInteger(previousSequence) &&
+      value.service_sequence <= previousSequence
+    )
+      return null;
+    return value;
+  }
+  function campaignFreshness(stream, now = Date.now()) {
+    const contactAge = Number.isFinite(stream.lastContactMs)
+      ? Math.max(0, (now - stream.lastContactMs) / 1000)
+      : null;
+    const controllerAge =
+      typeof stream.snapshotAge === "number" &&
+      Number.isFinite(stream.snapshotAge)
+        ? Math.max(0, stream.snapshotAge + (contactAge ?? 0))
+        : null;
+    const reachable =
+      stream.connected === true && contactAge !== null && contactAge <= 5;
+    return {
+      contactAge,
+      controllerAge,
+      reachable,
+      stale:
+        !reachable ||
+        stream.controllerStale !== false ||
+        (controllerAge !== null && controllerAge > 5),
+    };
+  }
+  function campaignServiceURL(raw) {
+    if (typeof raw !== "string") return null;
+    try {
+      const url = new URL(raw);
+      return ["http:", "https:"].includes(url.protocol) &&
+        !url.username &&
+        !url.password
+        ? url.href
+        : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  function campaignAge(timestamp, now = Date.now()) {
+    const stamp =
+      typeof timestamp === "number" ? timestamp : Date.parse(timestamp);
+    return Number.isFinite(stamp)
+      ? `vor ${duration(Math.max(0, (now - stamp) / 1000))}`
+      : "Noch nicht gemeldet";
+  }
+  function updateCampaignPublicationControls() {
+    const enabled = $("#campaign-github-enabled").checked;
+    $("#campaign-github-repository").disabled = !enabled;
+    $("#campaign-github-branch").disabled = !enabled;
+    const credentials = state.publicationStatus;
+    $("#campaign-github-status").textContent = !credentials
+      ? "GitHub-Zugang noch nicht geprüft. Das lokale Paper-Paket bleibt unabhängig davon verfügbar."
+      : credentials.configured
+        ? `GitHub-Token ${credentials.credential_source === "local_file" ? "in privater lokaler Datei" : "in der Backend-Umgebung"} erkannt; Berechtigung wird beim Upload geprüft. Kein Token wird im Browser gespeichert.`
+        : "Kein bestätigter GitHub-Zugang verfügbar. Im WSL-Terminal ./configure_github.sh einrichten und den Status aktualisieren. Die Kampagne kann laufen; das lokale Paper-Paket bleibt verfügbar.";
+  }
+  function updateCampaignStart() {
+    const active = state.campaigns.some(
+      (row) =>
+        campaignActive(row) ||
+        ["preparing", "publishing"].includes(row.publication?.status),
+    );
+    $("#campaign-start").disabled = state.campaignStarting || active;
+  }
+  function renderCampaignTransport() {
+    const stream = state.campaignStream,
+      fresh = campaignFreshness(stream);
+    const idle =
+      state.campaignsLoaded &&
+      stream.activeCampaignId === null &&
+      !state.campaigns.some(campaignActive) &&
+      !stream.error;
+    const mode =
+      stream.mode === "api-fallback"
+        ? " · API-Fallback"
+        : stream.mode === "snapshot"
+          ? " · JSON-Statuskanal"
+          : "";
+    $("#campaign-stream-state").textContent = fresh.reachable
+      ? idle
+        ? `Kontakt verbunden · kein aktiver Lauf${mode}`
+        : fresh.stale
+          ? `Controller-Status veraltet${mode}`
+          : `Status verbunden${mode}`
+      : stream.mode === "connecting"
+        ? "Verbindung wird aufgebaut"
+        : stream.lastContactMs
+          ? "Statusdienst nicht erreichbar"
+          : "Warte auf Statusdienst";
+    $("#campaign-stream-state").className =
+      `pill ${fresh.reachable && (!fresh.stale || idle) ? "cyan" : "amber"}`;
+    $("#campaign-contact-age").textContent =
+      fresh.contactAge === null
+        ? "Noch kein Kontakt"
+        : `vor ${duration(fresh.contactAge)}`;
+    $("#campaign-contact-note").textContent = stream.serviceHeartbeatAt
+      ? `Dienst: ${date(stream.serviceHeartbeatAt)}`
+      : "Der eigenständige Dienst liefert kleine Statusdaten.";
+    $("#campaign-controller-age").textContent =
+      fresh.controllerAge === null
+        ? "Unbekannt"
+        : `Snapshot ${duration(fresh.controllerAge)} alt`;
+    $("#campaign-controller-note").textContent = idle
+      ? `Kein aktiver Controller gemeldet.${fresh.stale ? " Historischer Snapshot; kein aktueller Laufstatus." : ""}`
+      : fresh.stale
+        ? "Letzte Werte; aktueller Laufzustand nicht bestätigt."
+        : stream.controllerHeartbeatAt
+          ? `Controller: ${date(stream.controllerHeartbeatAt)}`
+          : "Aktueller Controller-Snapshot";
+    $("#campaign-progress-age").textContent = campaignAge(stream.lastProgressAt);
+    const notice = $("#campaign-stream-notice");
+    notice.hidden =
+      !stream.error && (!fresh.stale || idle) && stream.mode !== "api-fallback";
+    notice.textContent =
+      stream.mode === "api-fallback"
+        ? `Degradierter API-Fallback: Diese Statusquelle hängt vom Hauptprozess ab und bietet keine unabhängige Erreichbarkeitsgarantie. Es werden ausschließlich kleine Statussnapshots geladen.${stream.error ? ` ${stream.error}` : ""}`
+        : stream.error ||
+          (fresh.stale
+            ? "Ein erreichbarer Statusdienst belegt keinen aktuellen Trainingsfortschritt. Veraltete Werte werden nicht als laufender Fortschritt ausgegeben."
+            : "");
+    updateCampaignStart();
+  }
+  function campaignCard(row) {
+    const fresh = campaignFreshness(state.campaignStream),
+      active = campaignActive(row);
+    const counts = row.counts || {},
+      eta = campaignEta(row.eta);
+    const title = row.name || row.id;
+    const status = `${active && fresh.stale ? "Zuletzt gemeldet: " : ""}${campaignStatusLabel(row.status)}${active && fresh.stale ? " · Status veraltet" : ""}`;
+    const details = button(
+      "Details öffnen",
+      () => action(() => loadCampaignDetail(row.id)),
+      "button button-quiet",
+      "folder",
+    );
+    details.dataset.campaignDetails = row.id;
+    const actions = [details];
+    if (active && !["cancelling", "stopping"].includes(row.status))
+      actions.push(
+        button(
+          "Abbrechen",
+          () => action(() => campaignAction(row.id, "cancel")),
+          "button button-quiet",
+          "stop",
+        ),
+      );
+    if (
+      ["failed", "cancelled", "interrupted"].includes(row.status) &&
+      row.resumable !== false &&
+      row.can_resume !== false
+    )
+      actions.push(
+        button(
+          "Fortsetzen",
+          () => action(() => campaignAction(row.id, "resume")),
+          "button button-quiet",
+          "play",
+        ),
+      );
+    if (campaignTerminal(row))
+      actions.push(
+        download(
+          `/api/campaigns/${encodeURIComponent(row.id)}/paper-bundle`,
+          "Paper-Paket",
+        ),
+      );
+    const publication =
+      typeof row.publication === "object" && row.publication
+        ? row.publication
+        : { status: row.publication };
+    const pubURL = githubPublicationURL(publication.url);
+    if (pubURL)
+      actions.push(
+        el("a", {
+          href: pubURL,
+          target: "_blank",
+          rel: "noopener noreferrer",
+          class: "button button-quiet",
+          text: "GitHub öffnen",
+        }),
+      );
+    if (
+      campaignTerminal(row) &&
+      ["failed", "interrupted"].includes(publication.status)
+    )
+      actions.push(
+        button(
+          "Veröffentlichung wiederholen",
+          () => action(() => campaignAction(row.id, "publish")),
+          "button button-quiet",
+          "upload",
+        ),
+      );
+    for (const node of actions) {
+      node.dataset.campaignControl = `${row.id}:${node.getAttribute("href") || node.textContent}`;
+      if (node.tagName === "BUTTON")
+        node.disabled =
+          state.campaignActions.has(row.id) ||
+          (node.textContent === "Fortsetzen" &&
+            state.campaigns.some(
+              (entry) =>
+                campaignActive(entry) ||
+                ["preparing", "publishing"].includes(entry.publication?.status),
+            ));
+    }
+    const rawProgress =
+      typeof row.progress === "number" && Number.isFinite(row.progress)
+        ? row.progress
+        : null;
+    const progress =
+      rawProgress === null
+        ? null
+        : Math.max(
+            0,
+            Math.min(1, rawProgress > 1 ? rawProgress / 100 : rawProgress),
+          );
+    return el(
+      "article",
+      {
+        class: `campaign-card${active && fresh.stale ? " campaign-card-stale" : ""}`,
+        dataset: { campaignId: row.id },
+      },
+      [
+        el("div", { class: "campaign-card-heading" }, [
+          el("div", {}, [
+            el("h3", { text: title }),
+            el("small", { text: campaignPhaseLabel(row.phase) }),
+          ]),
+          pill(
+            status,
+            active && !fresh.stale
+              ? "cyan"
+              : ["failed", "interrupted"].includes(row.status) ||
+                  (fresh.stale && active)
+                ? "amber"
+                : "",
+          ),
+        ]),
+        el("div", {
+          class: "campaign-job-context",
+          text:
+            [
+              row.profile_id ? `Profil ${row.profile_id}` : "",
+              row.topology_id ? `Topologie ${row.topology_id}` : "",
+              row.trial !== null && row.trial !== undefined
+                ? `Suchversuch ${row.trial}`
+                : "",
+            ]
+              .filter(Boolean)
+              .join(" · ") || "Noch kein einzelner Arbeitsschritt gemeldet.",
+        }),
+        el("div", { class: "campaign-progress" }, [
+          el("progress", {
+            max: 1,
+            ...(progress === null ? {} : { value: progress }),
+            "aria-label": `Kampagnenfortschritt ${row.id}`,
+          }),
+          el("small", {
+            text:
+              progress === null
+                ? "Fortschritt noch nicht quantifiziert"
+                : `${num(progress * 100, 1)} %${active && fresh.stale ? " · letzter Stand" : ""}`,
+          }),
+        ]),
+        el(
+          "div",
+          { class: "campaign-counts" },
+          [
+            ["Geplant", counts.planned],
+            ["Abgeschlossen", counts.completed],
+            ["Fehlgeschlagen", counts.failed],
+            ["Ausgeschlossen", counts.excluded],
+          ].map(([label, value]) =>
+            el("div", {}, [
+              el("small", { text: label }),
+              el("strong", { text: num(value, 0) }),
+            ]),
+          ),
+        ),
+        el("div", { class: "campaign-timing" }, [
+          el("p", {}, [
+            el("span", { text: "Restzeit der aktuellen Phase" }),
+            el("strong", { text: eta.text }),
+          ]),
+          el("small", { text: eta.basis }),
+          el("p", {
+            text: `Fachlicher Fortschritt: ${campaignAge(row.last_progress_at)}`,
+          }),
+        ]),
+        Number(counts.failed) > 0 || Number(counts.excluded) > 0
+          ? el("p", {
+              class: "campaign-warning",
+              text: "Nicht alle Schritte oder Daten wurden erfolgreich verarbeitet. Fehlgeschlagene und ausgeschlossene Einträge sind kein Trainingsnachweis; Gründe im Detail prüfen.",
+            })
+          : null,
+        Number(row.warnings_count) > 0
+          ? el("p", {
+              class: "field-help",
+              text: `${num(row.warnings_count, 0)} Hinweise im Kampagnendetail`,
+            })
+          : null,
+        row.error || row.reason_code
+          ? el("p", {
+              class: "campaign-warning",
+              text: row.error || `Beendigungsgrund: ${row.reason_code}`,
+            })
+          : null,
+        el("div", { class: "campaign-publication-state" }, [
+          pill(
+            publication.status === "pending"
+              ? "Zum Upload vorgemerkt"
+              : publicationStateLabel(publication.status),
+          ),
+          publication.error ? el("small", { text: publication.error }) : null,
+        ]),
+        el("div", { class: "campaign-card-actions" }, actions),
+      ],
+    );
+  }
+  function renderCampaignList() {
+    if (state.view !== "automatik") return;
+    const query = $("#campaign-filter").value.trim().toLocaleLowerCase("de-DE");
+    const visible = state.campaigns.filter(
+      (row) =>
+        !query ||
+        `${row.id} ${row.name || ""} ${row.status} ${campaignStatusLabel(row.status)} ${row.phase} ${row.profile_id || ""} ${row.topology_id || ""}`
+          .toLocaleLowerCase("de-DE")
+          .includes(query),
+    );
+    $("#campaign-count").textContent = state.campaignsLoaded
+      ? `${num(state.campaigns.length, 0)} Kampagnen`
+      : "Noch nicht geladen";
+    const holder = $("#campaign-list");
+    const focusKey = holder.contains(document.activeElement)
+      ? document.activeElement?.dataset.campaignControl
+      : null;
+    holder.replaceChildren(
+      ...(visible.length
+        ? visible.slice(0, 100).map(campaignCard)
+        : [
+            empty(
+              state.campaignsLoaded
+                ? "Keine Kampagne für diese Ansicht. Eine neue Kampagne kann links gestartet werden."
+                : "Kampagnenübersicht noch nicht erreichbar.",
+            ),
+          ]),
+    );
+    if (focusKey)
+      $$("[data-campaign-control]", holder)
+        .find((node) => node.dataset.campaignControl === focusKey)
+        ?.focus({ preventScroll: true });
+    $("#campaign-list-note").textContent =
+      state.campaignOmitted > 0
+        ? `Die Serverübersicht lässt ${num(state.campaignOmitted, 0)} ältere Kampagnen aus. Die Suche umfasst die in dieser Sitzung geladenen Statusdaten; gespeicherte Paper-Pakete bleiben im Datenverzeichnis erhalten.`
+        : visible.length > 100
+          ? `100 von ${num(visible.length, 0)} Einträgen angezeigt. Die Suche schränkt die geladenen Statusdaten ein. Vollberichte werden erst beim Öffnen geladen.`
+          : "Live-Karten verwenden nur kleine Statusdaten. Bereits geöffnete Details bleiben beim Lesen unverändert.";
+  }
+  function acceptCampaignFrame(payload, generation) {
+    if (generation !== state.campaignStream.generation) return false;
+    const stream = state.campaignStream;
+    const frame = campaignStatusFrame(payload, stream.instance, stream.sequence);
+    if (!frame) {
+      if (
+        payload?.schema_version !== 1 ||
+        payload.service_instance_id !== stream.instance ||
+        payload.service_sequence !== stream.sequence ||
+        !Array.isArray(payload.snapshot?.campaigns)
+      )
+        return false;
+      // A repeated cached heartbeat proves contact, not newer controller data.
+      stream.snapshotAge = campaignFreshness(stream).controllerAge;
+      stream.lastContactMs = Date.now();
+      stream.connected = true;
+      renderCampaignTransport();
+      renderCampaignList();
+      return true;
+    }
+    stream.instance = frame.service_instance_id;
+    stream.sequence = frame.service_sequence;
+    stream.lastContactMs = Date.now();
+    stream.connected = true;
+    stream.serviceHeartbeatAt = frame.service_heartbeat_at;
+    stream.snapshotAge = frame.controller_snapshot_age_seconds;
+    stream.controllerStale = frame.controller_snapshot_stale;
+    stream.controllerHeartbeatAt = frame.snapshot.controller_heartbeat_at;
+    stream.activeCampaignId = frame.snapshot.active_campaign_id || null;
+    stream.lastProgressAt =
+      frame.snapshot.last_progress_at ||
+      frame.snapshot.campaigns.find((row) => row.id === stream.activeCampaignId)
+        ?.last_progress_at;
+    stream.error = frame.snapshot_error
+      ? `Controller-Snapshot: ${frame.snapshot_error}`
+      : null;
+    state.campaigns = mergeCampaignSummaries(
+      state.campaigns,
+      frame.snapshot.campaigns,
+    );
+    state.campaignsLoaded = true;
+    renderCampaignTransport();
+    renderCampaignList();
+    return true;
+  }
+  function closeCampaignStream() {
+    const stream = state.campaignStream;
+    ++stream.generation;
+    stream.source?.close();
+    stream.source = null;
+    clearTimeout(stream.reconnectTimer);
+    stream.reconnectTimer = null;
+    clearTimeout(stream.fallbackTimer);
+    stream.fallbackTimer = null;
+    clearInterval(stream.watchdog);
+    stream.watchdog = null;
+    stream.connected = false;
+    stream.snapshotAbort?.abort();
+    stream.snapshotAbort = null;
+  }
+  function campaignAPIFallbackURL(raw, baseHref) {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    try {
+      const base = new URL(baseHref),
+        url = new URL(raw, base);
+      return ["http:", "https:"].includes(url.protocol) &&
+        url.origin === base.origin &&
+        url.pathname.endsWith("/api/campaigns/status") &&
+        !url.username &&
+        !url.password
+        ? url.href
+        : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  function campaignSnapshotTarget(stream, now = Date.now()) {
+    if (
+      stream.snapshotURL &&
+      (!stream.snapshotFailed || now >= (stream.snapshotRetryAt || 0))
+    )
+      return { url: stream.snapshotURL, api: false };
+    if (stream.apiFallbackURL) return { url: stream.apiFallbackURL, api: true };
+    return stream.snapshotURL ? { url: stream.snapshotURL, api: false } : null;
+  }
+  function scheduleCampaignSnapshot(generation) {
+    const stream = state.campaignStream;
+    if (
+      stream.fallbackTimer ||
+      generation !== stream.generation ||
+      !campaignSnapshotTarget(stream)
+    )
+      return;
+    stream.fallbackTimer = setTimeout(async () => {
+      stream.fallbackTimer = null;
+      if (
+        generation !== stream.generation ||
+        (stream.mode === "sse" && stream.connected)
+      )
+        return;
+      const target = campaignSnapshotTarget(stream);
+      if (!target) return;
+      const controller = new AbortController();
+      stream.snapshotAbort = controller;
+      const timeout = setTimeout(() => controller.abort(), 4000);
+      try {
+        const response = await fetch(target.url, {
+          cache: "no-store",
+          credentials: target.api ? "same-origin" : "omit",
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("Statusquelle nicht erreichbar");
+        const payload = await response.json();
+        if (
+          generation !== stream.generation ||
+          (stream.mode === "sse" && stream.connected)
+        )
+          return;
+        stream.mode = target.api ? "api-fallback" : "snapshot";
+        if (!target.api) stream.snapshotFailed = false;
+        if (!acceptCampaignFrame(payload, generation))
+          throw new Error("Kein aktueller Statussnapshot");
+      } catch (_) {
+        if (generation === stream.generation) {
+          if (!target.api) {
+            stream.snapshotFailed = true;
+            stream.snapshotRetryAt = Date.now() + 30000;
+          }
+          stream.connected = false;
+          stream.error = target.api
+            ? "Auch der API-Fallback ist nicht erreichbar. Letzte Werte bleiben sichtbar; aktueller Laufzustand unbekannt."
+            : "Der eigenständige Statusdienst ist nicht erreichbar. Soweit verfügbar wird der degradierte API-Fallback geprüft.";
+          renderCampaignTransport();
+          renderCampaignList();
+        }
+      } finally {
+        clearTimeout(timeout);
+        if (stream.snapshotAbort === controller) stream.snapshotAbort = null;
+        if (generation === stream.generation && stream.mode !== "sse")
+          scheduleCampaignSnapshot(generation);
+      }
+    }, 1000);
+  }
+  function retryCampaignSource(generation) {
+    const stream = state.campaignStream;
+    if (!stream.reconnectTimer && generation === stream.generation)
+      stream.reconnectTimer = setTimeout(
+        () => {
+          stream.reconnectTimer = null;
+          connectCampaignSource(generation);
+        },
+        Math.min(10000, 1000 * 2 ** Math.min(4, stream.failures - 1)),
+      );
+  }
+  function connectCampaignSource(generation) {
+    const stream = state.campaignStream;
+    if (generation !== stream.generation || stream.source) return;
+    if (typeof EventSource !== "function") {
+      stream.mode = "snapshot";
+      stream.error =
+        "SSE wird von diesem Browser nicht unterstützt; nutze den eigenständigen JSON-Statuskanal.";
+      scheduleCampaignSnapshot(generation);
+      renderCampaignTransport();
+      return;
+    }
+    if (!["api-fallback", "snapshot"].includes(stream.mode))
+      stream.mode = "connecting";
+    let source;
+    try {
+      source = new EventSource(stream.url, { withCredentials: false });
+    } catch (_) {
+      stream.failures++;
+      if (!["api-fallback", "snapshot"].includes(stream.mode))
+        stream.mode = "reconnecting";
+      stream.error = "Statuskanal konnte nicht geöffnet werden.";
+      scheduleCampaignSnapshot(generation);
+      retryCampaignSource(generation);
+      renderCampaignTransport();
+      return;
+    }
+    stream.source = source;
+    source.addEventListener("status", (event) => {
+      if (generation !== stream.generation || stream.source !== source) return;
+      try {
+        const payload = JSON.parse(event.data);
+        if (acceptCampaignFrame(payload, generation)) {
+          stream.mode = "sse";
+          stream.failures = 0;
+          stream.snapshotFailed = false;
+          clearTimeout(stream.fallbackTimer);
+          stream.fallbackTimer = null;
+          renderCampaignTransport();
+        }
+      } catch (_) {
+        stream.error =
+          "Ungültige Statusnachricht; letzter gültiger Stand bleibt erhalten.";
+        renderCampaignTransport();
+      }
+    });
+    source.onerror = () => {
+      if (generation !== stream.generation || stream.source !== source) return;
+      source.close();
+      stream.source = null;
+      if (!["api-fallback", "snapshot"].includes(stream.mode)) {
+        stream.connected = false;
+        stream.mode = "reconnecting";
+      }
+      stream.failures++;
+      stream.error =
+        "Statusverbindung unterbrochen. Wiederverbindung läuft; letzte Werte sind nicht als aktueller Laufzustand bestätigt.";
+      renderCampaignTransport();
+      renderCampaignList();
+      if (stream.failures >= 3) {
+        scheduleCampaignSnapshot(generation);
+        if (
+          !stream.lastRediscovery ||
+          Date.now() - stream.lastRediscovery >= 30000
+        ) {
+          stream.lastRediscovery = Date.now();
+          loadCampaigns({ silent: true });
+        }
+      }
+      retryCampaignSource(generation);
+    };
+  }
+  function startCampaignStream(discovery) {
+    const url = campaignServiceURL(discovery?.url),
+      snapshotURL = campaignServiceURL(discovery?.snapshot_url),
+      apiFallbackURL = campaignAPIFallbackURL(
+        discovery?.fallback_url,
+        location.href,
+      );
+    const stream = state.campaignStream;
+    if (!url && !snapshotURL && !apiFallbackURL) {
+      stream.error =
+        "Kein eigenständiger Statuskanal entdeckt. Übersicht manuell aktualisieren.";
+      renderCampaignTransport();
+      return;
+    }
+    if (
+      stream.url === url &&
+      stream.snapshotURL === snapshotURL &&
+      stream.apiFallbackURL === apiFallbackURL &&
+      (stream.source || stream.reconnectTimer || stream.fallbackTimer)
+    )
+      return;
+    closeCampaignStream();
+    stream.url = url;
+    stream.snapshotURL = snapshotURL;
+    stream.apiFallbackURL = apiFallbackURL;
+    stream.snapshotFailed = false;
+    stream.snapshotRetryAt = 0;
+    stream.failures = 0;
+    stream.mode = "connecting";
+    stream.error = null;
+    const generation = stream.generation;
+    stream.watchdog = setInterval(() => {
+      renderCampaignTransport();
+      renderCampaignList();
+    }, 1000);
+    if (url) connectCampaignSource(generation);
+    else {
+      stream.mode = "snapshot";
+      scheduleCampaignSnapshot(generation);
+    }
+  }
+  async function loadCampaigns({ silent = false } = {}) {
+    if (state.campaignLoading) return;
+    state.campaignLoading = true;
+    const before = `${state.campaignStream.instance}:${state.campaignStream.sequence}`;
+    try {
+      const result = await api("/api/campaigns");
+      state.campaigns = mergeCampaignSummaries(
+        state.campaigns,
+        itemArray(result, "campaigns"),
+        before !==
+          `${state.campaignStream.instance}:${state.campaignStream.sequence}`,
+      );
+      state.campaignsLoaded = true;
+      state.campaignOmitted = Number(result.omitted_count) || 0;
+      startCampaignStream(result.status_stream);
+      renderCampaignList();
+      updateCampaignStart();
+    } catch (error) {
+      state.campaignStream.error =
+        "Kampagnenübersicht konnte nicht geladen werden. Der letzte Statusstand bleibt sichtbar.";
+      renderCampaignTransport();
+      renderCampaignList();
+      if (!silent) throw error;
+    } finally {
+      state.campaignLoading = false;
+    }
+  }
+  async function startCampaign() {
+    if (state.campaignStarting) return;
+    const form = $("#campaign-form");
+    if (!form.reportValidity()) return;
+    const f = new FormData(form);
+    const config = campaignConfig({
+      ...Object.fromEntries(f),
+      allow_same_session: form.elements.allow_same_session.checked,
+      github_publication: {
+        enabled: form.elements.github_enabled.checked,
+        repository: form.elements.github_repository.value,
+        branch: form.elements.github_branch.value,
+      },
+    });
+    state.campaignStarting = true;
+    updateCampaignStart();
+    const notice = $("#campaign-action-notice");
+    notice.hidden = false;
+    notice.textContent = "Kampagne wird angelegt …";
+    const sequence = state.campaignStream.sequence;
+    try {
+      const result = await api("/api/campaigns", {
+        method: "POST",
+        body: config,
+      });
+      const row = campaignSummary(result.campaign || result);
+      if (!row)
+        throw new Error(
+          "Kampagne wurde nicht mit einer gültigen Kennung bestätigt.",
+        );
+      state.campaigns = mergeCampaignSummaries(
+        state.campaigns,
+        [row],
+        sequence !== state.campaignStream.sequence,
+      );
+      state.campaignsLoaded = true;
+      notice.textContent =
+        "Kampagne angelegt. Sie läuft unabhängig vom Browser weiter. Aktuelle Schritte erscheinen über den Statusdienst.";
+      renderCampaignList();
+    } catch (error) {
+      notice.textContent = `Anlegen nicht bestätigt: ${errorMessage(error)}. Statusliste vor einem erneuten Start prüfen.`;
+      throw error;
+    } finally {
+      state.campaignStarting = false;
+      updateCampaignStart();
+    }
+  }
+  async function campaignAction(id, kind) {
+    if (state.campaignActions.has(id)) return;
+    if (!["cancel", "resume", "publish"].includes(kind))
+      throw new Error("Ungültige Kampagnenaktion.");
+    state.campaignActions.add(id);
+    renderCampaignList();
+    const sequence = state.campaignStream.sequence;
+    try {
+      const result = await api(
+        `/api/campaigns/${encodeURIComponent(id)}/${kind}`,
+        { method: "POST", body: {} },
+      );
+      state.campaigns = mergeCampaignSummaries(
+        state.campaigns,
+        [result.campaign || result],
+        sequence !== state.campaignStream.sequence,
+      );
+      toast(
+        {
+          cancel:
+            "Abbruch angefordert. Laufende Schritte werden vom Controller beendet.",
+          resume:
+            "Fortsetzung angefordert. Der Statuskanal zeigt den weiteren Verlauf.",
+          publish:
+            "Veröffentlichung angefordert. Keine zusätzlichen Trainingsjobs gestartet.",
+        }[kind],
+      );
+    } finally {
+      state.campaignActions.delete(id);
+      renderCampaignList();
+    }
+  }
+  function campaignDetailTable(title, rows, columns) {
+    return el("section", { class: "campaign-detail-section" }, [
+      el("h3", { text: `${title} · ${num(rows.length, 0)}` }),
+      rows.length
+        ? el(
+            "div",
+            {
+              class: "table-scroll",
+              role: "region",
+              tabIndex: 0,
+              "aria-label": `${title}, horizontal scrollbar`,
+            },
+            [
+              el("table", { class: "data-table campaign-detail-table" }, [
+                el("thead", {}, [
+                  el(
+                    "tr",
+                    {},
+                    columns.map(([label]) => el("th", { text: label })),
+                  ),
+                ]),
+                el(
+                  "tbody",
+                  {},
+                  rows.slice(0, 200).map((row) =>
+                    el(
+                      "tr",
+                      {},
+                      columns.map(([, value]) => el("td", { text: value(row) })),
+                    ),
+                  ),
+                ),
+              ]),
+            ],
+          )
+        : empty("Keine Einträge im geladenen Detailstand."),
+      rows.length > 200
+        ? el("p", {
+            class: "field-help",
+            text: "Erste 200 Einträge angezeigt. Vollständige Daten im lokalen Paper-Paket.",
+          })
+        : null,
+    ]);
+  }
+  function campaignDetailData(detail) {
+    return {
+      profiles: arr(detail.profiles || detail.plan?.profiles),
+      exclusions: [
+        ...arr(detail.exclusions || detail.plan?.exclusions),
+        ...arr(detail.failures),
+      ],
+      results: arr(detail.model_results || detail.modelresults || detail.results),
+      rankings: detail.rankings_by_profile || detail.rankings || null,
+    };
+  }
+  function campaignFinalTestValue(row, key) {
+    return row.phase === "final_test" ||
+      row.evaluation_scope === "validation_and_test"
+      ? row.metrics?.[key]
+      : null;
+  }
+  function renderCampaignDetail(detail) {
+    const holder = $("#campaign-detail");
+    $("#campaign-detail-title").textContent =
+      `Kampagne ${text(detail.name, detail.id)}`;
+    $("#campaign-detail-time").textContent =
+      `Geladen ${date(new Date().toISOString())}; kein automatisches Berichtspolling.`;
+    const { profiles, exclusions, results, rankings } =
+      campaignDetailData(detail);
+    replaceContent(
+      holder,
+      el("p", {
+        class: "field-help",
+        text: "Dieser Detailstand bleibt beim Lesen stabil. Aktuelle Laufzustände stehen in den Live-Karten; eine neue Detailabfrage erfolgt ausschließlich über „Details aktualisieren“.",
+      }),
+      detail.config?.allow_same_session === true
+        ? el("p", {
+            class: "campaign-warning",
+            text: "Aufnahmen derselben Sitzung wurden zugelassen. Bewertung und Ranking belegen dadurch keine Übertragbarkeit auf eine neue Empfangssitzung.",
+          })
+        : null,
+      campaignDetailTable("Datenprofile", profiles, [
+        ["Profil", (row) => text(row.name || row.id || row.profile_id)],
+        [
+          "Labelgrundlage",
+          (row) =>
+            `${text(row.label_axis)} · ${row.label_source === "generator_reference" ? "Generatorreferenz" : text(row.label_source, "Bibliothekslabels")}`,
+        ],
+        [
+          "Segmentlänge",
+          (row) => num(row.segment_length ?? row.config?.segment_length, 0),
+        ],
+        [
+          "Dateien / Topologien",
+          (row) =>
+            `${num(arr(row.recording_ids).length, 0)} / ${num(arr(row.topology_ids).length, 0)}`,
+        ],
+        [
+          "Grund / Grenzen",
+          (row) => text(row.reason || row.error || arr(row.warnings).join(" · ")),
+        ],
+      ]),
+      campaignDetailTable("Ausschlüsse und Ausfälle", exclusions, [
+        [
+          "Eintrag",
+          (row) =>
+            typeof row === "string"
+              ? row
+              : text(
+                  row.recording_id || row.topology_id || row.profile_id || row.id,
+                ),
+        ],
+        [
+          "Grund",
+          (row) =>
+            typeof row === "string"
+              ? row
+              : text(row.reason || row.error || row.message || row.reason_code),
+        ],
+      ]),
+      campaignDetailTable("Modellergebnisse", results, [
+        [
+          "Topologie / Profil",
+          (row) =>
+            `${text(row.name || row.topology_id)} · ${text(row.profile_id)}`,
+        ],
+        ["Status", (row) => campaignStatusLabel(row.status)],
+        ["Validierungs-F1", (row) => percent(row.validation?.macro_f1)],
+        [
+          "Finaltest-BA",
+          (row) => percent(campaignFinalTestValue(row, "balanced_accuracy")),
+        ],
+        ["Score (Validierung)", (row) => num(row.score?.total ?? row.score)],
+        ["Trainingszeit", (row) => duration(row.metrics?.training_seconds)],
+        ["Hinweise", (row) => text(row.reason || row.error)],
+      ]),
+      rankings
+        ? el("section", { class: "campaign-detail-section" }, [
+            el("h3", { text: "Validierungsrangfolgen je Datenprofil" }),
+            el("p", {
+              class: "field-help",
+              text: "Jedes Datenprofil hat eine eigene Vergleichsgruppe. Die Rangfolge verwendet Validierungswerte; abschließende Testwerte bleiben davon getrennt.",
+            }),
+            generatorJSONDetails("Gespeicherte Rangfolgen ansehen", rankings),
+          ])
+        : null,
+      generatorJSONDetails("Vollständiger Detailstand als JSON", detail),
+    );
+  }
+  async function loadCampaignDetail(id) {
+    const sequence = ++state.campaignDetailSequence;
+    state.selectedCampaign = id;
+    const panel = $("#campaign-detail-panel");
+    panel.hidden = false;
+    $("#campaign-detail").replaceChildren(
+      empty("Kampagnendetails werden einmalig geladen …"),
+    );
+    const detail = await api(`/api/campaigns/${encodeURIComponent(id)}`);
+    if (
+      sequence !== state.campaignDetailSequence ||
+      state.selectedCampaign !== id
+    )
+      return;
+    state.campaignDetail = detail;
+    renderCampaignDetail(detail);
+    panel.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+  function setupCampaignEvents() {
+    $("#campaign-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      action(startCampaign);
+    });
+    $("#campaign-github-enabled").addEventListener(
+      "change",
+      updateCampaignPublicationControls,
+    );
+    $("#campaign-reconnect").addEventListener("click", () =>
+      action(async () => {
+        closeCampaignStream();
+        await Promise.all([loadCampaigns(), loadPublicationStatus()]);
+        updateCampaignPublicationControls();
+      }),
+    );
+    $("#campaign-filter").addEventListener("input", renderCampaignList);
+    $("#campaign-detail-refresh").addEventListener(
+      "click",
+      () =>
+        state.selectedCampaign &&
+        action(() => loadCampaignDetail(state.selectedCampaign)),
+    );
+    $("#campaign-detail-close").addEventListener("click", () => {
+      ++state.campaignDetailSequence;
+      state.selectedCampaign = null;
+      $("#campaign-detail-panel").hidden = true;
+    });
+    window.addEventListener("pagehide", closeCampaignStream);
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) loadCampaigns({ silent: true });
+    });
+    updateCampaignPublicationControls();
+  }
   function setupEvents() {
+    setupCampaignEvents();
     updateAllRecordingsControls();
     $("#experiment-source").addEventListener("change", updateAllRecordingsControls);
     $("#experiment-evaluation-mode").addEventListener("change", updateAllRecordingsControls);
@@ -9699,6 +10887,7 @@
       else if (state.view === "drohnen") openDialog("bridge-dialog");
       else if (state.view === "analyse") action(() => loadAnalysis(true));
       else if (state.view === "generator") action(planGenerator);
+      else if (state.view === "automatik") action(loadCampaigns);
     });
     $("#receiver-form").addEventListener("submit", (event) => {
       event.preventDefault();
@@ -10060,7 +11249,7 @@
       state.wasReceiving = receiverRunning();
       if (state.view === "experimente") {
         await loadExperiments();
-        if (state.selectedExperiment)
+        if (state.view === "experimente" && state.selectedExperiment)
           await loadExperiment(state.selectedExperiment);
       }
     } catch (e) {
@@ -10076,6 +11265,9 @@
       document.documentElement.dataset.theme = "dark";
     }
     setupEvents();
+    const campaignFirst = location.hash === "#automatik";
+    if (campaignFirst) changeView("automatik");
+    else loadCampaigns({ silent: true });
     updateReceiverFields();
     updateOptimizationControls();
     const clock = () => {
@@ -10090,17 +11282,15 @@
     const initial = await Promise.allSettled([
       loadStatus(),
       loadSettings(),
-      loadRecordings(),
-      loadTopologies(),
+      ...(campaignFirst ? [] : [loadRecordings(), loadTopologies()]),
       loadLiveComparison(),
       loadGeneratorStatus(),
     ]);
     for (const result of initial) {
       if (result.status === "rejected") showError(result.reason);
     }
-    await changeView(
-      titles[location.hash.slice(1)] ? location.hash.slice(1) : "empfang",
-    );
+    if (!campaignFirst)
+      await changeView(titles[location.hash.slice(1)] ? location.hash.slice(1) : "empfang");
     drawSpectrum();
     drawWaterfall();
     setInterval(poll, 1800);

@@ -1,11 +1,11 @@
 # Softwareprüfung und Abnahmegrenzen
 
-Prüfstand: 25. November 2026, SignalClassifier 0.7.2, Linux x86_64, Python 3.12.14, NumPy 2.3.5, SciPy 1.17.0, PyTorch 2.15.0+cpu. Kein physischer SDR und keine CUDA-GPU in der Entwicklungsumgebung.
+Prüfstand: 1. Dezember 2026, SignalClassifier 0.8.0, Linux x86_64, Python 3.12.14, NumPy 2.3.5, SciPy 1.17.0, PyTorch 2.15.0+cpu. Kein physischer SDR und keine CUDA-GPU in der Entwicklungsumgebung.
 
 ## Ausgeführt
 
 - Gesamtsuite: `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 .venv/bin/python -m unittest discover -s tests -v`.
-- 437 Python-Softwaretests bestanden, einschließlich optionaler neuronaler CPU-Tests; zusätzliche JavaScript-Logiktests prüfen Wasserfall, Vergleichsansicht, Sammelauswahl, Bereinigung, Optimierung, Ressourcensteuerung, Telemetrie, Mehrsignalanalyse, Generatoroberfläche und Veröffentlichung. Der Wheel-/Asset-Prüfstand 0.4.0 bleibt als frühere Prüfung dokumentiert.
+- 503 Python-Softwaretests bestanden, einschließlich optionaler neuronaler CPU-Tests; zusätzliche JavaScript-Logiktests prüfen Wasserfall, Vergleichsansicht, Sammelauswahl, Bereinigung, Optimierung, Ressourcensteuerung, Telemetrie, Mehrsignalanalyse, Generatoroberfläche, Automatik und Veröffentlichung. Der Wheel-/Asset-Prüfstand 0.4.0 bleibt als frühere Prüfung dokumentiert.
 - SigMF cf32-/ci16-Roundtrip, Daten-/Indexvalidierung, begrenzte Reads, Replay bis EOF, sichtbarer Treiberfehler ohne Simulation, Stock-Pluto-Grenzen.
 - Energieselektive Kanalaufnahme mit echten numerischen IQ-Daten, Frequenz-/Sampleherkunft, kontinuierlicher FIR-/Dezimationsphase und gemeinsamer Speichergrenze.
 - Begrenzter Inferenzpuffer über mehrere dezimierte Blöcke mit Rücksetzung bei Kanal-/Frequenz-/Ratenwechsel; atomarer Zugriff auf IQ und zugehörige RF-Parameter.
@@ -18,6 +18,20 @@ Prüfstand: 25. November 2026, SignalClassifier 0.7.2, Linux x86_64, Python 3.12
 - JavaScript-Syntax, Shell-Syntax, eindeutige HTML-IDs und Abgleich statischer JavaScript-ID-Referenzen mit dem HTML.
 
 Die Tests messen echte Rechenpfade auf generierten beziehungsweise gespeicherten Test-IQ-Daten. Hohe AM/FM-Genauigkeit auf diesen Daten wird nicht auf reales Flugfunk-/UKW-Material übertragen.
+
+## Ergänzungen in 0.8.0
+
+- Vollständige Suite: **503 Tests bestanden in 125,9 Sekunden**. Der vorgeschaltete 502-Test-Lauf war ebenfalls grün; die zusätzliche Regression sichert die gemischte CPU-/GPU-Zulassung ab. JavaScript- und Shellprüfungen sowie `git diff --check` bestanden.
+- 17 Planertests prüfen bibliotheksweite Origin-/Payload-/Duplikatkomponenten auch über ausgelassene Brückendateien, tatsächliche Sitzungsmetadaten, feste Generator-Kohorten, Labelachsen, vollständige Gruppensplits, kurze/lange Profile, große Datei-/Klassen-/Topologiebestände und Speicher-/Fensterquoten. Keine numerischen Trainings-/Testfenster werden bei der Planung ausgewertet; Duplikat-Hashes streamen Dateibytes.
+- Neun ML-Adaptertests prüfen verzögerte numerische Testzugriffe für Baseline und Suche, feste Fensteranker, Modell-/Normierungs-/Topologiebindung, unveränderte Validierungsscores und idempotente Finalisierung. Ein echter numerischer Integrationstest führt Planer, isolierten Baselineworker und getrennten Finaltestworker aus.
+- Zehn Statusdiensttests prüfen eigenen Prozess ohne Runtime/NumPy/Torch, begrenzte atomische Statusdateien, Origin/Token/Read-only-Vertrag, fortlaufende Lebenszeichen bei unverändertem Controller und blockiertem Dateileser, langsame Clients, Wiederverbindung und sichtbaren veralteten Zustand. Vier weitere echte Spawn-Tests prüfen kooperative/unkooperative Stallabbrüche, keine Rücksetzung durch Heartbeats oder Koordinationsphasen, fortlaufende Epochenschritte und Weiterlauf anderer Jobs. Produktionswartezeit bleibt mindestens zwei Stunden oder vier erwartete Schrittdauern; kurze Testwächter werden ausschließlich intern injiziert.
+- Vier reine ETA-Tests prüfen eigene Topologie-/Profilreferenzen, unbekannte Zeiten ohne Grundlage, Skalierung aus Basismessungen, breite Näherungsintervalle, Parallelisierung und Phasenbarrieren. Diese Tests sind keine Messung der Vorhersagegüte auf einer Workstation.
+- Elf Steuerungs-/HTTP-Tests prüfen die sofortige Hintergrundannahme ohne Archivscan, kleine Statusabfragen, Ressourcenausschluss gegenüber manuellen Experimenten, Betriebssystem-Lease, Erkennung eines lebenden Controllers, gezielte Bereinigung nach hartem Controllerabbruch, kompakten Statusindex und unverfälschte Heartbeat-Alter. Ein vollständiger numerischer Lauf umfasst Planung, Baseline, Optimierungsversuch, Finaltest, Modellregistrierung und lokales Paper-Paket. Wiederaufnahme verwendet abgeschlossene Jobs unverändert; geänderte Quelldaten werden abgewiesen. Ein CPU-Baselinejob darf die GPU-Erkennung für andere Jobs im Paket nicht deaktivieren; dieser Ressourcentest verwendet eine simulierte Ausführung, keine CUDA-Hardware.
+- Elf Kampagnen-Publikationstests plus die bisherigen Publikations-/Zugangstests prüfen feste öffentliche Feldlisten, getrennte Klassenprofile, Validierungsranking, einzelne Trialmetriken, pseudonyme Herkunft, Dateigrößen/-namen, Branch-Schutz und atomaren nicht-erzwungenen GitHub-Transport. Kein echter Upload und kein Lesen persönlicher Zugangsdaten ausgeführt.
+- JavaScript-Syntax/-Logik und Shell-Syntax aller Start-/Einrichtungshelfer bestanden. Browserprüfungen bei 1440 und 390 Pixeln verwenden sowohl vollständig abgefangene Kampagnenaktionen als auch echte lokale Read-only-Discovery/SSE: höchstens ein Stream, exakter Origin, Hintergrund-/Hidden-Fortsetzung, veralteter Controller trotz lebendem Statusdienst, Details nur auf Abruf, gekennzeichneter API-Ersatzpfad nach simuliertem Portfehler und Rückkehr zum separaten Dienst. Keine Überläufe, Browserfehler, echten Kampagnenstarts, Uploads oder SDR-Aktionen durch diese Browserprüfungen.
+- Wheel `signalclassifier-0.8.0-py3-none-any.whl` ohne weitere Abhängigkeiten gebaut; sieben Kampagnenmodule und drei statische Oberflächenassets im Archiv geprüft. Lokale Testdaten und Screenshots bleiben außerhalb von Git.
+
+Physische CUDA-Beschleunigung, dauerhafte Erreichbarkeit unter der tatsächlichen Windows-/WSL-Last und die native SDR-Kette sind damit nicht abgenommen. [Automatik: Bedienung und Grenzen](automatik.md).
 
 ## Ergänzungen in 0.7.2
 

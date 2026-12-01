@@ -143,6 +143,9 @@
       <button class="rail-btn" data-view="experimente" title="Experimente">
         <svg class="icon"><use href="#i-flask" /></svg><span>Experimente</span>
       </button>
+      <button class="rail-btn" data-view="automatik" title="Automatik">
+        <svg class="icon"><use href="#i-network" /></svg><span>Automatik</span>
+      </button>
       <button class="rail-btn" data-view="modelle" title="Modelle">
         <svg class="icon"><use href="#i-box" /></svg><span>Modelle</span>
       </button>
@@ -3035,6 +3038,313 @@
                   neue Sitzungen ist damit nicht nachgewiesen.
                 </p>
                 <div id="experiment-result-body" hidden></div>
+              </article>
+            </div>
+          </div>
+        </section>
+        <section
+          class="view"
+          id="view-automatik"
+          hidden
+          aria-label="Automatische Trainingskampagnen"
+        >
+          <article class="panel campaign-intro">
+            <div>
+              <span class="panel-kicker"
+                >VON DER DATENBASIS ZU DEN BESTEN KANDIDATEN</span
+              >
+              <h2>Ein Start. Nachvollziehbare Schritte.</h2>
+              <p>
+                Die Kampagne übernimmt alle bestätigten Aufnahmen und
+                verfügbaren Topologien aus der Bibliothek. Sie prüft passende
+                Datenprofile, vergleicht die Modelle und optimiert die besten
+                Kandidaten. Nicht nutzbare Aufnahmen und fehlgeschlagene
+                Schritte bleiben mit Begründung sichtbar.
+              </p>
+            </div>
+            <ol class="campaign-steps" aria-label="Kampagnenablauf">
+              <li><strong>01</strong><span>Daten & Profile prüfen</span></li>
+              <li><strong>02</strong><span>Topologien vergleichen</span></li>
+              <li>
+                <strong>03</strong><span>Top-K automatisch optimieren</span>
+              </li>
+              <li><strong>04</strong><span>Paper-Daten bereitstellen</span></li>
+            </ol>
+            <p class="campaign-intro-note">
+              Kein Gesamtzeitlimit. Ein Schritt ohne fachlichen Fortschritt wird
+              nach dem größeren Wert aus zwei Stunden und dem Vierfachen seiner
+              erwarteten Dauer abgebrochen; die übrigen Schritte können
+              weiterlaufen. Ausgefallene Schritte zählen nicht als trainiert.
+              Schließen des Browsers beendet die Kampagne nicht.
+            </p>
+          </article>
+          <div class="campaign-workspace">
+            <form id="campaign-form" class="panel campaign-config">
+              <div class="panel-heading">
+                <div>
+                  <span class="panel-kicker">AUTOMATIK EINRICHTEN</span>
+                  <h2>Kampagne starten</h2>
+                </div>
+              </div>
+              <div class="form-body">
+                <div class="campaign-scope">
+                  <strong>Gesamte bestätigte Bibliothek</strong>
+                  <p>
+                    Die tatsächlich ausgewählten Dateien, Topologien und
+                    Ausschlüsse werden beim Start festgehalten. Kein
+                    synthetischer Ersatz für fehlende Aufnahmen.
+                  </p>
+                </div>
+                <div class="form-pair">
+                  <label
+                    >Beste Kandidaten je Datenprofil<input
+                      type="number"
+                      name="optimization_top_k"
+                      min="1"
+                      max="10"
+                      step="1"
+                      value="10"
+                      required /></label
+                  ><label
+                    >Suchversuche je Topologie<input
+                      type="number"
+                      name="optimization_trials"
+                      min="1"
+                      max="50"
+                      step="1"
+                      value="30"
+                      required
+                  /></label>
+                </div>
+                <p class="field-help">
+                  Bis zu zehn geeignete Kandidaten je vergleichbarem
+                  Datenprofil; die tatsächlich bewertbaren Modelle ergeben sich
+                  aus der Datenprüfung. Auswahl und Ranking basieren auf
+                  Validierung, der abschließende Test bleibt getrennt.
+                </p>
+                <div class="form-pair">
+                  <label
+                    >Zufallsstartwert<input
+                      type="number"
+                      name="seed"
+                      value="42"
+                      min="0"
+                      max="2147483647"
+                      step="1"
+                      required /></label
+                  ><label
+                    >Rechengerät<select name="device">
+                      <option value="auto">Automatisch</option>
+                      <option value="cpu">CPU</option>
+                      <option value="cuda">CUDA-GPU</option>
+                    </select></label
+                  >
+                </div>
+                <label class="checkbox"
+                  ><input
+                    name="allow_same_session"
+                    type="checkbox"
+                    checked
+                  /><span
+                    >Aufnahmen derselben Sitzung in Training, Validierung und
+                    Test zulassen.</span
+                  ></label
+                >
+                <p class="field-help">
+                  Ursprüngliche Aufnahmen und ihre abgeleiteten Clips bleiben
+                  zusammen. Gemeinsame Empfangsbedingungen begrenzen die Aussage
+                  über neue Sitzungen; diese Einschränkung bleibt in den
+                  Ergebnissen erhalten.
+                </p>
+                <details class="campaign-advanced">
+                  <summary>Segmentlängen anpassen</summary>
+                  <label
+                    >Segmentlängen [Samples]<input
+                      name="segment_lengths"
+                      value="512, 1024, 2048, 4096"
+                      required
+                    /><small
+                      >1–8 ganze Werte von 256 bis 65.536, mit Komma trennen.
+                      Die Kampagne prüft die Eignung der Aufnahmen.</small
+                    ></label
+                  >
+                </details>
+                <section
+                  class="campaign-publication-config"
+                  aria-label="GitHub-Veröffentlichung der Kampagne"
+                >
+                  <label class="checkbox"
+                    ><input
+                      name="github_enabled"
+                      id="campaign-github-enabled"
+                      type="checkbox"
+                      checked
+                    /><span
+                      >Paper-Daten nach Abschluss auf GitHub
+                      veröffentlichen</span
+                    ></label
+                  >
+                  <label
+                    >Repository · Eigentümer/Name<input
+                      name="github_repository"
+                      id="campaign-github-repository"
+                      value="schildtaero/SignalClassifier"
+                      autocomplete="off" /></label
+                  ><label
+                    >Ergebnis-Branch<input
+                      name="github_branch"
+                      id="campaign-github-branch"
+                      value="experiment-results"
+                      autocomplete="off"
+                  /></label>
+                  <p class="field-help">
+                    Veröffentlicht werden bereinigte Struktur- und
+                    Ergebnisdaten, auch verfügbare Teilresultate. IQ-Daten,
+                    Gewichte, lokale Pfade und Zugangsdaten gehören nicht zum
+                    öffentlichen Paket.
+                  </p>
+                  <p id="campaign-github-status" class="field-help">
+                    Zugang noch nicht geprüft. Das lokale Paper-Paket bleibt
+                    unabhängig davon verfügbar.
+                  </p>
+                </section>
+                <p class="field-help">
+                  Der Start legt die Kampagne im Backend an. Die Steuerung läuft
+                  dort weiter; eine Wiederverbindung des Statuskanals startet
+                  keine zusätzlichen Jobs.
+                </p>
+              </div>
+              <div class="panel-actions">
+                <button
+                  type="submit"
+                  class="button button-primary"
+                  id="campaign-start"
+                >
+                  <svg class="icon"><use href="#i-play" /></svg>Kampagne starten
+                </button>
+              </div>
+              <p
+                id="campaign-action-notice"
+                class="campaign-action-notice"
+                role="status"
+                hidden
+              ></p>
+            </form>
+            <div class="campaign-main">
+              <article class="panel campaign-contact-panel">
+                <div class="panel-heading">
+                  <div>
+                    <span class="panel-kicker">STATUSKANAL & QUELLE</span>
+                    <h2>Kontakt & Fortschritt</h2>
+                  </div>
+                  <span class="pill" id="campaign-stream-state"
+                    >Noch nicht verbunden</span
+                  >
+                </div>
+                <div class="campaign-contact-grid">
+                  <div>
+                    <small>LETZTER KONTAKT</small
+                    ><strong id="campaign-contact-age">—</strong
+                    ><span id="campaign-contact-note"
+                      >Warte auf den Statusdienst</span
+                    >
+                  </div>
+                  <div>
+                    <small>CONTROLLER-STATUS</small
+                    ><strong id="campaign-controller-age">—</strong
+                    ><span id="campaign-controller-note"
+                      >Noch kein Snapshot</span
+                    >
+                  </div>
+                  <div>
+                    <small>FACHLICHER FORTSCHRITT</small
+                    ><strong id="campaign-progress-age">—</strong
+                    ><span
+                      >Ein Kontakt-Ping ist kein Trainingsfortschritt.</span
+                    >
+                  </div>
+                </div>
+                <p
+                  id="campaign-stream-notice"
+                  class="campaign-stream-notice"
+                  hidden
+                ></p>
+                <div class="panel-actions">
+                  <button
+                    type="button"
+                    class="button button-quiet"
+                    id="campaign-reconnect"
+                  >
+                    <svg class="icon"><use href="#i-refresh" /></svg>Status neu
+                    verbinden
+                  </button>
+                </div>
+              </article>
+              <article class="panel campaign-list-panel">
+                <div class="panel-heading">
+                  <div>
+                    <span class="panel-kicker">KLEINE LIVE-STATUSDATEN</span>
+                    <h2>Kampagnen</h2>
+                  </div>
+                  <span class="pill" id="campaign-count"
+                    >Noch nicht geladen</span
+                  >
+                </div>
+                <div class="campaign-filter">
+                  <label
+                    ><span class="sr-only">Kampagnen filtern</span
+                    ><input
+                      id="campaign-filter"
+                      type="search"
+                      placeholder="Kennung, Phase oder Status suchen …"
+                  /></label>
+                </div>
+                <div id="campaign-list">
+                  <div class="empty-state compact">
+                    Kampagnenübersicht wird beim Öffnen geladen.
+                  </div>
+                </div>
+                <p
+                  id="campaign-list-note"
+                  class="field-help campaign-list-note"
+                ></p>
+              </article>
+              <article
+                class="panel campaign-detail-panel"
+                id="campaign-detail-panel"
+                hidden
+              >
+                <div class="panel-heading">
+                  <div>
+                    <span class="panel-kicker"
+                      >DETAILS NUR AUF ANFORDERUNG</span
+                    >
+                    <h2 id="campaign-detail-title">Kampagnendetails</h2>
+                  </div>
+                  <button
+                    type="button"
+                    class="icon-button"
+                    id="campaign-detail-close"
+                    aria-label="Kampagnendetails schließen"
+                  >
+                    <svg class="icon"><use href="#i-close" /></svg>
+                  </button>
+                </div>
+                <div class="campaign-detail-toolbar">
+                  <button
+                    type="button"
+                    class="button button-quiet"
+                    id="campaign-detail-refresh"
+                  >
+                    <svg class="icon"><use href="#i-refresh" /></svg>Details
+                    aktualisieren</button
+                  ><span class="field-help" id="campaign-detail-time"></span>
+                </div>
+                <div id="campaign-detail" class="campaign-detail">
+                  <div class="empty-state compact">
+                    Eine Kampagne auswählen.
+                  </div>
+                </div>
               </article>
             </div>
           </div>

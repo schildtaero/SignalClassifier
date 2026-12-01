@@ -597,8 +597,9 @@ def _software(value):
     out.update(_bools(value, ("working_tree_dirty",)))
     out["dependencies"] = {key: version for key in ("numpy", "scipy", "torch", "fastapi", "uvicorn", "psutil", "python-multipart")
                            if isinstance(version := _obj(value.get("dependencies")).get(key), str) and _VERSION.fullmatch(version)}
-    known_files = {name + ".py" for name in ("__init__", "__main__", "app", "db", "drones", "experiment_log", "labels", "ml", "optimization", "receivers", "reporting", "sigmf", "topologies", "execution", "telemetry", "decision", "publication", "analysis_runtime", "surveillance", "spectrum_stream", "generation", "waveforms", "onair", "txhardware", "training_plan")}
+    known_files = {name + ".py" for name in ("__init__", "__main__", "app", "db", "drones", "experiment_log", "labels", "ml", "optimization", "receivers", "reporting", "sigmf", "topologies", "execution", "telemetry", "decision", "publication", "analysis_runtime", "surveillance", "spectrum_stream", "generation", "waveforms", "onair", "txhardware", "training_plan", "campaigns", "campaign_worker", "campaign_planning", "campaign_status", "campaign_publication", "campaign_eta", "campaign_lease")}
     out["source_files_sha256"] = {key: digest for key, raw in _obj(value.get("source_files_sha256")).items() if key in known_files and (digest := _digest(raw))}
+    out["source_fingerprint_sha256"] = _digest(value.get("source_fingerprint_sha256"))
     out["data_catalogues_sha256"] = {key: digest for key, raw in _obj(value.get("data_catalogues_sha256")).items()
                                     if key in {"onair-generators.json", "onair-modes.json"} and (digest := _digest(raw))}
     return out
@@ -730,12 +731,13 @@ class _GitHub:
         self.token = token
         self.deadline = time.monotonic() + 120
         self.calls = 0
+        self.max_calls = 40
         self.opener = urllib.request.build_opener(_NoRedirect())
 
     def request(self, method, path, data=None):
         self.calls += 1
         remaining = self.deadline - time.monotonic()
-        if remaining <= 0 or self.calls > 40:
+        if remaining <= 0 or self.calls > self.max_calls:
             raise PublicationError("timeout")
         body = _encoded(data) if data is not None else None
         request = urllib.request.Request("https://api.github.com" + path, data=body, method=method,
@@ -772,6 +774,18 @@ def publish_package(publication, experiment_id, files) -> dict:
     if not isinstance(experiment_id, str) or re.fullmatch(r"[a-fA-F0-9]{32}", experiment_id) is None:
         raise PublicationError("invalid_package")
     _check_package(files)
+    return _publish_files(settings, experiment_id, files, directory_prefix="paper-results")
+
+
+def _publish_files(settings, experiment_id, files, *, directory_prefix):
+    """Private transport; callers must apply their closed package validator first."""
+    if directory_prefix not in {"paper-results", "paper-campaigns"}:
+        raise PublicationError("invalid_package")
+    if not isinstance(experiment_id, str) or re.fullmatch(r"[a-fA-F0-9]{32}", experiment_id) is None:
+        raise PublicationError("invalid_package")
+    settings = normalize_publication(settings)
+    if not settings["enabled"]:
+        return {"status": "disabled"}
     token = _token()
     if not token:
         raise PublicationError("missing_credentials")
@@ -779,9 +793,11 @@ def publish_package(publication, experiment_id, files) -> dict:
         raise PublicationError("invalid_credentials")
     repository, branch = settings["repository"], settings["branch"]
     api = _GitHub(token); base = "/repos/" + repository
+    if directory_prefix == "paper-campaigns":
+        api.max_calls = min(280, max(40, len(files) + 24))
     ref_path = base + "/git/ref/heads/" + urllib.parse.quote(branch, safe="")
     update_path = base + "/git/refs/heads/" + urllib.parse.quote(branch, safe="")
-    directory = "paper-results/" + experiment_id.lower()
+    directory = directory_prefix + "/" + experiment_id.lower()
     try:
         repo = api.request("GET", base)
         default = repo.get("default_branch")
@@ -816,7 +832,8 @@ def publish_package(publication, experiment_id, files) -> dict:
             if already_exists:
                 published = head
             else:
-                published = _sha(api.request("POST", base + "/git/commits", {"message": "Publish sanitized experiment " + experiment_id.lower(), "tree": tree, "parents": [head]})["sha"])
+                kind = "campaign" if directory_prefix == "paper-campaigns" else "experiment"
+                published = _sha(api.request("POST", base + "/git/commits", {"message": "Publish sanitized " + kind + " " + experiment_id.lower(), "tree": tree, "parents": [head]})["sha"])
                 try:
                     api.request("PATCH", update_path, {"sha": published, "force": False})
                 except PublicationError as error:

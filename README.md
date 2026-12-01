@@ -1,4 +1,8 @@
-# SignalClassifier 0.7.2
+# SignalClassifier 0.8.0
+
+Version 0.8.0 ergänzt **Automatik-Kampagnen**: Alle bestätigten Aufnahmen und verfügbaren registrierten Topologien werden geprüft. Auswertbare Herkunfts-/Labelprofile erhalten feste Datenfenster; pro Vergleichsgruppe werden alle passenden Netze verglichen und die besten zehn mit standardmäßig 30 Suchversuchen optimiert. Testdaten bleiben bis zur festgeschriebenen Auswahl zurückgehalten. Ungeeignete Daten und einzelne Modellfehler werden begründet, fertige Ergebnisse behalten.
+
+Der Hintergrundcontroller besitzt eine gemeinsame Betriebssystemsperre; ein eigener schlanker Statusprozess zeigt Kontakt, tatsächlichen Fortschritt und eine gemessene beziehungsweise ausdrücklich angenäherte Restzeitspanne. Es gibt kein Gesamtzeitlimit. Ohne fachlichen Fortschritt greift je Schritt ein Wächter nach mindestens zwei Stunden oder vierfacher erwarteter Dauer. Modelle und Paper-Pakete werden gespeichert; der eingeschaltete GitHub-Export veröffentlicht ausschließlich bereinigte wissenschaftliche Struktur und Ergebnisse. [Bedienung, Wiederaufnahme und Grenzen](docs/automatik.md).
 
 Version 0.7.2 ergänzt **„Alle gewählten Aufnahmen nur trainieren“** im Experiment-Setup. Der geprüfte Trainingsplan passt die Segmentlänge an kurze Dateien an, deaktiviert automatische Hyperparametersuche und Generator-Holdout und behält alle gewählten Dateien bei. Vollständige Präfixsegmente werden innerhalb von 128 MiB IQ und 4096 Trainingssegmenten auf die Dateien verteilt; das ist eine begrenzte Stichprobe, keine Verarbeitung jeder Rohprobe. Modelle bleiben ausdrücklich unbewertet und erhalten kein Genauigkeitsranking. [Vorgehen und Grenzen](docs/training-mit-allen-aufnahmen.md).
 

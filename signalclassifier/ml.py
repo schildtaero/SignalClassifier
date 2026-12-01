@@ -320,6 +320,8 @@ def _validate_config(config):
     if not isinstance(effects, dict) or any(key not in limits or isinstance(value, bool) or not isinstance(value, (int, float)) or not np.isfinite(value) or not 0 <= value <= limits[key] for key, value in effects.items()):
         raise ValueError("Ungültige Kanalaugmentation; siehe dokumentierte Wertebereiche.")
     c["augmentation"] = effects
+    if "dataset_plan" in c:
+        c["dataset_plan"] = _normalize_dataset_plan(c)
     return c
 
 
@@ -388,7 +390,7 @@ def _split_metadata(config):
     return {"allow_same_session": config.get("allow_same_session", False),
             "use_all_recordings": config.get("use_all_recordings", False),
             "respect_generation_splits": config.get("respect_generation_splits", False),
-            "split_source": "generator_plan" if config.get("respect_generation_splits") else "group_assignment",
+            "split_source": "campaign_plan" if config.get("dataset_plan") else "generator_plan" if config.get("respect_generation_splits") else "group_assignment",
             "split_policy": "synthetic_origin_holdout" if synthetic else "recording_holdout_same_session_allowed" if relaxed else "session_holdout",
             "validation_independence": {"split_unit": "original_recording" if relaxed else "session" if config.get("source") == "recordings" else "synthetic_origin",
                                         "session_independence_required": evaluated and not relaxed and not synthetic,
@@ -417,6 +419,7 @@ def _recording_inventory(entry, *, allow_same_session=False):
                        or glob.get("signalclassifier:origin_recording_id") or next(iter(parents), None)
                        or glob.get("sc:recording_id") or entry.get("id") or Path(path).stem)
     result = {**entry, "metadata_path": str(path), "group_id": group_id, "session_group_id": group_id,
+            "metadata_session_group_id": str(info.get("group_id") or group_id),
             "recording_group_id": recording_id,
             "recording_identifiers": tuple(str(x) for x in (entry.get("id"), info.get("id"), Path(path).stem,
                                            glob.get("sc:recording_id")) if x),
@@ -483,9 +486,177 @@ def _effective_recording_groups(entries, allow_same_session=False, *, respect_ge
 
 
 def _config_recording_inventory(config, entries):
+    if config.get("dataset_plan"):
+        return _planned_recording_inventory(config, entries)
     relaxed = config.get("allow_same_session", False)
     values = [_recording_inventory(entry, allow_same_session=True) if relaxed else _recording_inventory(entry) for entry in entries]
     return _effective_recording_groups(values, relaxed, respect_generation_splits=config.get("respect_generation_splits", False))
+
+
+def _normalize_dataset_plan(config):
+    """Strict metadata-only admission of a frozen campaign sampling plan."""
+    plan = config.get("dataset_plan")
+    if config.get("source") != "recordings" or config.get("use_all_recordings"):
+        raise ValueError("dataset_plan benötigt Aufnahmen und darf nicht mit use_all_recordings kombiniert werden.")
+    if not isinstance(plan, dict) or set(plan) != {"schema_version", "anchor_samples", "recordings", "sha256"}:
+        raise ValueError("dataset_plan benötigt genau schema_version, anchor_samples, recordings und sha256.")
+    anchor = plan["anchor_samples"]
+    if type(plan["schema_version"]) is not int or plan["schema_version"] != 1 or type(anchor) is not int or not 256 <= anchor <= 65536:
+        raise ValueError("Ungültige dataset_plan-Version oder Ankerlänge (256–65536).")
+    rows = plan["recordings"]
+    entries = config.get("recordings", [])
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_RECORDINGS or len(rows) != len(entries):
+        raise ValueError("dataset_plan muss jede ausgewählte Aufnahme genau einmal enthalten.")
+    identifiers = [entry.get("id") for entry in entries if isinstance(entry, dict)]
+    if len(identifiers) != len(entries) or any(not isinstance(value, str) or not value or len(value) > 1024 for value in identifiers) or len(set(identifiers)) != len(identifiers):
+        raise ValueError("Geplante Aufnahmen benötigen unterschiedliche, nichtleere IDs.")
+    seen, counts = set(), {split: 0 for split in ("train", "validation", "test")}
+    normalized_rows = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"recording_id", "group_id", "split", "sample_starts"}:
+            raise ValueError("Ungültige Aufnahmezeile im dataset_plan.")
+        identifier, group, split, starts = (row[key] for key in ("recording_id", "group_id", "split", "sample_starts"))
+        if not isinstance(identifier, str) or identifier not in identifiers or identifier in seen:
+            raise ValueError("dataset_plan enthält eine unbekannte oder doppelte Aufnahme-ID.")
+        if not isinstance(group, str) or not group or len(group) > 1024 or not isinstance(split, str) or split not in counts:
+            raise ValueError("dataset_plan enthält eine ungültige Gruppe oder Splitzuordnung.")
+        if (not isinstance(starts, list) or not 1 <= len(starts) <= min(64, config.get("samples_per_class", 64))
+                or any(type(start) is not int or not 0 <= start <= 2 ** 63 - 1 - anchor for start in starts)
+                or starts != sorted(set(starts))):
+            raise ValueError("dataset_plan benötigt sortierte, unterschiedliche Samplepositionen innerhalb der bestehenden Aufnahmequote.")
+        seen.add(identifier)
+        counts[split] += len(starts)
+        normalized_rows.append({"recording_id": identifier, "group_id": group, "split": split, "sample_starts": list(starts)})
+    if any(count > MAX_SEGMENTS_PER_SPLIT for count in counts.values()):
+        raise ValueError("dataset_plan überschreitet 4096 Segmente je Split.")
+    if (counts["train"] + counts["validation"]) * anchor > MAX_RETAINED_IQ_SAMPLES or counts["test"] * anchor > MAX_RETAINED_IQ_SAMPLES:
+        raise ValueError("dataset_plan überschreitet das 128-MiB-IQ-Budget für Training/Validierung oder den getrennten Finaltest.")
+    value = {"schema_version": 1, "anchor_samples": anchor, "recordings": normalized_rows}
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    if not isinstance(plan["sha256"], str) or plan["sha256"] != digest or len(encoded) > 524288:
+        raise ValueError("dataset_plan-Prüfsumme stimmt nicht oder der Plan überschreitet das Metadatenbudget.")
+    return {**value, "sha256": digest}
+
+
+def _planned_recording_inventory(config, entries=None):
+    plan = _normalize_dataset_plan(config)
+    selected = config["recordings"] if entries is None else entries
+    if {entry.get("id") for entry in selected} != {row["recording_id"] for row in plan["recordings"]}:
+        raise ValueError("Der eingefrorene Aufnahmeplan darf nicht durch Filterung von Klassen oder Labels verändert werden.")
+    # These are byte-identity reads, never numeric test features. Check every
+    # locally detectable origin even when a planner supplies global group IDs.
+    values = [_recording_inventory(entry, allow_same_session=True) for entry in selected]
+    values = _effective_recording_groups(values, True, respect_generation_splits=True)
+    rows = {row["recording_id"]: row for row in plan["recordings"]}
+    owners, sessions, groups = {}, {}, {}
+    for entry in values:
+        row = rows[entry["id"]]
+        owner = (row["group_id"], row["split"])
+        local_group = entry["group_id"]
+        if local_group in owners and owners[local_group] != owner:
+            raise ValueError("dataset_plan trennt Ableitungen, Payloadursprünge oder exakte Dateikopien.")
+        owners[local_group] = owner
+        if not config.get("allow_same_session", False):
+            for session in {entry["metadata_session_group_id"], entry["session_group_id"]}:
+                if session in sessions and sessions[session] != owner:
+                    raise ValueError("dataset_plan trennt dieselbe Aufnahmesitzung ohne Zustimmung.")
+                sessions[session] = owner
+        if row["group_id"] in groups and groups[row["group_id"]] != row["split"]:
+            raise ValueError("dataset_plan teilt eine globale Herkunftsgruppe auf mehrere Splits auf.")
+        groups[row["group_id"]] = row["split"]
+        if any(start + plan["anchor_samples"] > entry["sample_count"] for start in row["sample_starts"]):
+            raise ValueError("Ein eingefrorenes Aufnahmefenster ist kürzer als der geplante Anker; keine Auffüllung oder Ersatzaufnahme.")
+        integrity = entry.get("integrity")
+        if isinstance(integrity, dict) and integrity.get("contains_sample_gaps") is True and config.get("evaluation_mode", "independent") != "training_only":
+            raise ValueError("Ein geplantes Auswertungsfenster enthält ausdrücklich gemeldete Samplelücken.")
+        entry.update(group_id=row["group_id"], session_group_id=entry["metadata_session_group_id"],
+                     planned_split=row["split"], sample_starts=list(row["sample_starts"]))
+    if config.get("respect_generation_splits"):
+        membership = {}
+        for entry in values:
+            membership.setdefault(entry["group_id"], set()).add(entry["label"])
+        declared = _resolve_split_assignments(config, values, membership, config.get("classes") or sorted({entry["label"] for entry in values}))
+        if any(declared[entry["group_id"]] != entry["planned_split"] for entry in values):
+            raise ValueError("Kampagnenplan widerspricht den festgelegten Generator-Kohorten.")
+    return values
+
+
+def _dataset_plan_readiness(config):
+    mode = config.get("evaluation_mode", "independent")
+    result = {"ready": False, "evaluation_mode": mode, "classes": [], "errors": [], "warnings": [], "group_count": 0,
+              **_split_metadata(config), **_generation_reference_metadata([])}
+    try:
+        plan = _normalize_dataset_plan(config)
+        lengths = config.get("segment_lengths", [config.get("segment_length", 4096)])
+        if not isinstance(lengths, list) or not lengths or any(type(n) is not int or not 256 <= n <= plan["anchor_samples"] for n in lengths):
+            raise ValueError("Kampagnensegmente müssen 256 bis anchor_samples Samples lang sein.")
+        if mode not in ("independent", "training_only"):
+            raise ValueError("Ungültiger Auswertungsmodus für den Kampagnenplan.")
+        if any(not isinstance(entry.get("label"), str) or not entry["label"] or entry.get("verified") is False for entry in config["recordings"]):
+            raise ValueError("Geplante Aufnahmen benötigen bestätigte oder kontrollierte Referenzlabels.")
+        inventory = _planned_recording_inventory(config)
+        classes = sorted({entry["label"] for entry in inventory})
+        if not 2 <= len(classes) <= 64:
+            raise ValueError("Kampagnenprofile benötigen zwei bis 64 Klassen.")
+        splits = {split: [entry for entry in inventory if entry["planned_split"] == split] for split in ("train", "validation", "test")}
+        if mode == "training_only" and (splits["validation"] or splits["test"]):
+            raise ValueError("Ein unvalidierter Kampagnenplan darf nur Trainingsfenster enthalten.")
+        for split in (("train",) if mode == "training_only" else ("train", "validation", "test")):
+            missing = sorted(set(classes) - {entry["label"] for entry in splits[split]})
+            if missing:
+                raise ValueError(f"Kampagnenplan: {split} fehlen Klassen {', '.join(missing)}.")
+        result.update(_generation_reference_metadata(inventory))
+        result.update(dataset_plan_sha256=plan["sha256"], segment_length=max(lengths),
+                      group_count=len({entry["group_id"] for entry in inventory}),
+                      session_group_count=len({entry["session_group_id"] for entry in inventory}),
+                      split_groups={split: sorted({entry["group_id"] for entry in entries}) for split, entries in splits.items()},
+                      recording_group_memberships=[{"recording_id": entry["id"], "session_group_id": entry["session_group_id"],
+                          "recording_group_id": entry["recording_group_id"], "effective_group_id": entry["group_id"]} for entry in inventory])
+        for label in classes:
+            entries = [entry for entry in inventory if entry["label"] == label]
+            result["classes"].append({"label": label, "recordings": len(entries),
+                "groups": len({entry["group_id"] for entry in entries}), "session_groups": len({entry["session_group_id"] for entry in entries}),
+                "segments": sum(len(entry["sample_starts"]) for entry in entries),
+                "usable_segments": sum(len(entry["sample_starts"]) for entry in entries),
+                "required_groups": 1 if mode == "training_only" else 3, "ready": True})
+        if result["generator_reference_summary"]["count"]:
+            result["warnings"].append("Generator-Referenzlabels sind bekannte Erzeugungssollwerte, kein unabhängiger Empfangs- oder Protokollnachweis.")
+        if config.get("allow_same_session"):
+            result["warnings"].append("Kampagnenplan erlaubt gemeinsame Aufnahmesitzungen; Payload-/Aufnahmeursprünge bleiben strikt getrennt, Sitzungsgeneralisierung ist nicht belegt.")
+        result["warnings"].append("Kampagnenfenster, Anker und Splits sind vorab festgelegt; Byte-Duplikatprüfung liest keine numerischen Testmerkmale.")
+        result["ready"] = True
+    except (ValueError, OSError, UnicodeError) as exc:
+        result["errors"].append(str(exc))
+    return result
+
+
+def _load_dataset_plan_groups(config, length, include_test=True, anchor_length=None, only_test=False):
+    from .sigmf import read_recording
+    plan = _normalize_dataset_plan(config)
+    if not 256 <= length <= plan["anchor_samples"] or (anchor_length is not None and anchor_length != plan["anchor_samples"]):
+        raise ValueError("Segment- oder Referenzlänge widerspricht dem eingefrorenen Kampagnenanker.")
+    readiness = _dataset_plan_readiness({**config, "segment_lengths": [length]})
+    if not readiness["ready"]:
+        raise ValueError(" ".join(readiness["errors"]))
+    inventory = _planned_recording_inventory(config)
+    groups, retained = {split: [] for split in ("train", "validation", "test")}, 0
+    for entry in inventory:
+        split = entry["planned_split"]
+        if (split == "test" and not include_test) or (only_test and split != "test"):
+            continue
+        for start in entry["sample_starts"]:
+            if retained + length > MAX_RETAINED_IQ_SAMPLES:
+                raise ValueError("Kampagnen-Ladephase überschreitet das 128-MiB-IQ-Budget.")
+            x, _ = read_recording(entry["metadata_path"], start=start, count=length)
+            if len(x) != length or not np.isfinite(x).all():
+                raise ValueError("Ein geplantes IQ-Fenster wurde verändert, ist verkürzt oder enthält ungültige Samples; kein Ersatz durch andere Daten.")
+            retained += length
+            groups[split].append({"iq": x, "label": config["classes"].index(entry["label"]),
+                "sample_rate": float(entry["sample_rate"]), "group_id": entry["group_id"],
+                "session_group_id": entry["session_group_id"], "recording_group_id": entry["recording_group_id"],
+                "sample_start": start, "source_window_samples": plan["anchor_samples"]})
+    return groups
 
 
 _GENERATION_FACETS = frozenset(("scheme", "waveform_family", "modulation", "protocol", "service", "emitter"))
@@ -649,6 +820,8 @@ def dataset_readiness(config: dict) -> dict:
                 "errors": ["Generator-Splits erfordern Aufnahmen und ausdrücklich allow_same_session=true."], "warnings": [], "group_count": 0}
     if isinstance(config.get("optimization"), dict) and config["optimization"].get("enabled") is True:
         return _optimization_readiness(config)
+    if "dataset_plan" in config:
+        return _dataset_plan_readiness(config)
     mode = config.get("evaluation_mode", "independent")
     required = 1 if mode == "training_only" else 3
     result = {"ready": False, "evaluation_mode": mode, "classes": [], "errors": [], "warnings": [], "group_count": 0}
@@ -938,6 +1111,8 @@ def _synthetic_groups(config, length, include_test=True, reference_length=None, 
 
 
 def _recording_groups(config, length, include_test=True, anchor_length=None, only_test=False):
+    if "dataset_plan" in config:
+        return _load_dataset_plan_groups(config, length, include_test, anchor_length, only_test)
     from .sigmf import read_recording
     items = config["recordings"]
     assignments, groups = {}, {"train": [], "validation": [], "test": []}
@@ -1005,6 +1180,11 @@ def _recording_groups(config, length, include_test=True, anchor_length=None, onl
 
 
 def _planned_split_groups(config):
+    if "dataset_plan" in config:
+        readiness = _dataset_plan_readiness({**config, "segment_lengths": [min(config.get("segment_length", 4096), config["dataset_plan"]["anchor_samples"])]})
+        if not readiness["ready"]:
+            raise ValueError(" ".join(readiness["errors"]))
+        return readiness["split_groups"]
     if config["source"] == "synthetic":
         groups = {"train": [], "validation": [], "test": []}
         n = config["samples_per_class"]
@@ -1265,12 +1445,16 @@ def _run_experiment_impl(config: dict, output_dir, progress=None, *, _evaluate_t
     experiment_wait_start = get_wait_seconds()
     c = _validate_config(config)
     if c["optimization"]["enabled"]:
-        return _run_optimization(c, output_dir, progress)
+        return _run_optimization(c, output_dir, progress, evaluate_final_test=_evaluate_test)
     readiness = dataset_readiness(c)
     if not readiness["ready"]:
         raise ValueError(" ".join(readiness["errors"]))
     reference_metadata = {key: copy.deepcopy(readiness[key]) for key in ("generator_reference_summary", "label_evidence")}
     reference_metadata["recording_sampling"] = copy.deepcopy(readiness.get("sampling"))
+    if c.get("dataset_plan"):
+        reference_metadata.update(dataset_plan=copy.deepcopy(c["dataset_plan"]), dataset_plan_sha256=c["dataset_plan"]["sha256"])
+        if _reference_length is None:
+            _reference_length = c["dataset_plan"]["anchor_samples"]
     if c["respect_generation_splits"] and _planned_groups is not None and _planned_split_groups(c) != _planned_groups:
         raise ValueError("Generator-Splitplan wurde seit der Suchplanung verändert; Experiment mit eingefrorenem Plan erneut starten.")
     training_only = c["evaluation_mode"] == "training_only"
@@ -1788,7 +1972,7 @@ def _evaluate_optimized_test(report, config, reference_length, progress=None):
     return time.perf_counter() - started
 
 
-def _run_optimization(config, output_dir, progress=None):
+def _run_optimization(config, output_dir, progress=None, *, evaluate_final_test=True):
     readiness = _optimization_readiness(config)
     if not readiness["ready"]:
         raise ValueError(" ".join(readiness["errors"]))
@@ -1796,7 +1980,7 @@ def _run_optimization(config, output_dir, progress=None):
     settings["search_space"] = readiness["optimization"]["search_space"]
     topology = validate_topology(config.get("topology") or {"id": config.get("topology_id", "feature-lda")})
     plan = sample_configurations(settings, config["seed"], family=topology["family"])
-    reference_length = max(settings["search_space"]["segment_lengths"])
+    reference_length = config["dataset_plan"]["anchor_samples"] if config.get("dataset_plan") else max(settings["search_space"]["segment_lengths"])
     split_groups = _planned_split_groups(config)
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -1978,17 +2162,20 @@ def _run_optimization(config, output_dir, progress=None):
                      "learning_rates": [best["config"]["learning_rate"]], "batch_sizes": [best["config"]["batch_size"]]}
     report["config"]["optimization"] = copy.deepcopy(settings)
     report["config"].update(best["config"])
-    try:
-        final_seconds = _evaluate_optimized_test(report, winner_config, reference_length, progress)
-    except BaseException as exc:
-        state["status"] = "interrupted"
-        state["final_test_status"] = "interrupted"
-        state["search_stop_reason"] = state["stop_reason"]
-        state["stop_reason"] = "user_cancellation" if "Cancel" in type(exc).__name__ else "interrupted"
-        state["interruption_reason"] = str(exc) or type(exc).__name__
-        save_state()
-        raise
-    state.update(status="completed", best_trial=best["trial"], best_config=best["config"], test_evaluations=1, final_test_seconds=final_seconds)
+    final_seconds = 0.
+    if evaluate_final_test:
+        try:
+            final_seconds = _evaluate_optimized_test(report, winner_config, reference_length, progress)
+        except BaseException as exc:
+            state["status"] = "interrupted"
+            state["final_test_status"] = "interrupted"
+            state["search_stop_reason"] = state["stop_reason"]
+            state["stop_reason"] = "user_cancellation" if "Cancel" in type(exc).__name__ else "interrupted"
+            state["interruption_reason"] = str(exc) or type(exc).__name__
+            save_state()
+            raise
+    state.update(status="completed", best_trial=best["trial"], best_config=best["config"], test_evaluations=int(evaluate_final_test),
+                 final_test_status="completed" if evaluate_final_test else "deferred", final_test_seconds=final_seconds)
     save_state()
     report["optimization"] = copy.deepcopy(state)
     report["execution"] = state.get("execution", {})
@@ -1999,8 +2186,120 @@ def _run_optimization(config, output_dir, progress=None):
     _json(Path(report["model_path"]) / "report.json", report)
     emit({"progress": 1., "stage": "complete", "optimization_trial": best["trial"],
           "optimization_best_config": best["config"], "optimization_stop_reason": state["stop_reason"],
-          "message": "Automatische Suche abgeschlossen; gewähltes Modell einmalig auf Finaltest geprüft"})
+          "message": "Automatische Suche abgeschlossen; gewähltes Modell einmalig auf Finaltest geprüft" if evaluate_final_test else "Automatische Suche abgeschlossen; Finaltest bleibt für den Kampagnenabschluss gesperrt"})
     return report
+
+
+def _campaign_artifacts_digest(model_path):
+    root = Path(model_path)
+    manifest = load_model_metadata(root)
+    domain = {key: value for key, value in manifest.items()
+              if key not in ("test_evaluation_available", "evaluation_scope", "final_test_evaluations")}
+    values = ["model.json|" + hashlib.sha256(json.dumps(domain, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                                                     allow_nan=False).encode()).hexdigest()]
+    for name in ("weights.pt", "weights.npz", "normalization.npz", "topology.json"):
+        path = root / name
+        if path.is_symlink():
+            raise ValueError("Kampagnenmodell darf keine symbolischen Artefaktverweise enthalten.")
+        if path.is_file():
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1_048_576), b""):
+                    digest.update(block)
+            values.append(f"{name}|{digest.hexdigest()}")
+    return hashlib.sha256("\n".join(values).encode()).hexdigest()
+
+
+def _campaign_evaluation_digest(config):
+    value = {key: config.get(key) for key in ("source", "classes", "evaluation_mode", "seed", "sample_rate",
+             "snr_db", "jitter", "augmentation", "include_clean", "allow_same_session", "respect_generation_splits")}
+    value["dataset_plan_sha256"] = config.get("dataset_plan", {}).get("sha256")
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+
+
+def run_campaign_candidate(config, output_dir, progress=None, *, _execution_context=None):
+    """Train/select one architecture on validation; leave final test untouched.
+
+    Campaign scheduling controls cancellation and overall budgets. HPO has no
+    per-topology wall deadline here; its bounded trial count remains effective.
+    """
+    c = validate_experiment_config(copy.deepcopy(config))
+    if len(c["topologies"]) != 1:
+        raise ValueError("Ein Kampagnenkandidat enthält genau eine Topologie.")
+    if c["source"] != "recordings" or not c.get("dataset_plan"):
+        raise ValueError("Aufnahme-Kampagnen benötigen einen vorab eingefrorenen dataset_plan.")
+    c["optimization"]["timeout_seconds"] = 0
+    if not c["optimization"]["enabled"]:
+        if len(c["segment_lengths"]) * len(c["learning_rates"]) * len(c["batch_sizes"]) != 1:
+            raise ValueError("Die Kampagnen-Baseline benötigt eine vorab festgelegte Konfiguration.")
+        c.update(segment_length=c["segment_lengths"][0], learning_rate=c["learning_rates"][0], batch_size=c["batch_sizes"][0])
+    c.update(topology=c["topologies"][0], topology_id=c["topologies"][0]["id"])
+    anchor = c["dataset_plan"]["anchor_samples"] if c.get("dataset_plan") else None
+    report = run_experiment(c, output_dir, progress, _evaluate_test=False, _reference_length=anchor,
+                            _planned_groups=_planned_split_groups(c), _execution_context=_execution_context)
+    report["campaign_candidate"] = {"schema_version": 1, "selection_locked": True,
+        "model_artifacts_sha256": _campaign_artifacts_digest(report["model_path"]),
+        "evaluation_sha256": _campaign_evaluation_digest(c),
+        "dataset_plan_sha256": c["dataset_plan"]["sha256"] if c.get("dataset_plan") else None,
+        "final_test_status": "unavailable_training_only" if c["evaluation_mode"] == "training_only" else "deferred",
+        "report_path": str((Path(output_dir) / "report.json").resolve())}
+    _json(Path(output_dir) / "report.json", report)
+    _json(Path(report["model_path"]) / "report.json", report)
+    return report
+
+
+def finalize_campaign_candidate(report, config, progress=None, *, _execution_context=None):
+    """Evaluate the locked candidate once, without re-ranking or re-selection."""
+    token = _EXECUTION_CONTEXT.set(_execution_context) if _execution_context is not None else None
+    try:
+        c = validate_experiment_config(copy.deepcopy(config))
+        result = copy.deepcopy(report)
+        lock = result.get("campaign_candidate") if isinstance(result, dict) else None
+        if not isinstance(lock, dict) or lock.get("selection_locked") is not True or c["evaluation_mode"] == "training_only":
+            raise ValueError("Finaltest benötigt einen fest ausgewählten, validierten Kampagnenkandidaten.")
+        if not result.get("evaluation_available") or result.get("classes") != c["classes"]:
+            raise ValueError("Klassen oder Bewertungsmodus stimmen nicht mit dem festgelegten Kandidaten überein.")
+        if lock.get("evaluation_sha256") != _campaign_evaluation_digest(c):
+            raise ValueError("Finaltest-Auswertungsbedingungen wurden nach der Kandidatenauswahl verändert.")
+        expected_plan = c["dataset_plan"]["sha256"] if c.get("dataset_plan") else None
+        if lock.get("dataset_plan_sha256") != expected_plan or result.get("dataset_plan_sha256") != expected_plan:
+            raise ValueError("Finaltest-Datenplan wurde gegenüber der Kampagnenauswahl verändert.")
+        if _planned_split_groups(c) != result["split_groups"]:
+            raise ValueError("Finaltest-Herkunftsgruppen wurden gegenüber der Kampagnenauswahl verändert.")
+        model_path = Path(result["model_path"])
+        manifest = load_model_metadata(model_path)
+        if (manifest["classes"] != result["classes"] or manifest["topology_id"] != result["topology"]["id"]
+                or manifest.get("dataset_plan_sha256") != expected_plan
+                or _campaign_artifacts_digest(model_path) != lock.get("model_artifacts_sha256")):
+            raise ValueError("Das für den Kampagnen-Finaltest festgelegte Modell wurde verändert.")
+        output = model_path.parent.parent if result.get("optimization", {}).get("enabled") else model_path.parent
+        if Path(lock.get("report_path", "")).resolve() != (output / "report.json").resolve():
+            raise ValueError("Der Kampagnenberichtspfad widerspricht dem gespeicherten Modell.")
+        if result.get("final_test_evaluations") == 1:
+            return result
+        if manifest.get("final_test_evaluations") == 1:
+            stored = json.loads((model_path / "report.json").read_text(encoding="utf-8"))
+            if stored.get("final_test_evaluations") == 1 and stored.get("campaign_candidate") == {**lock, "final_test_status": "completed"}:
+                return stored
+            raise ValueError("Finaltest wurde bereits begonnen oder ausgewertet; vollständigen gespeicherten Abschluss prüfen, keine automatische Wiederholung.")
+        candidate = next((entry for entry in result["candidates"] if entry["candidate"] == result["selected_candidate"]), None)
+        if candidate is None or int(candidate["segment_length"]) != manifest["segment_length"]:
+            raise ValueError("Gewählter Kampagnenkandidat und Modellfenster stimmen nicht überein.")
+        parameters = {key: candidate[key] for key in ("segment_length", "learning_rate", "batch_size", "epochs")}
+        winner = {**c, **parameters, "optimization": {"enabled": False},
+                  "segment_lengths": [parameters["segment_length"]], "learning_rates": [parameters["learning_rate"]], "batch_sizes": [parameters["batch_size"]]}
+        result["config"].update(parameters)
+        seconds = _evaluate_optimized_test(result, winner, result["reference_window_samples"], progress)
+        result["campaign_candidate"]["final_test_status"] = "completed"
+        if isinstance(result.get("optimization"), dict):
+            result["optimization"].update(test_evaluations=1, final_test_status="completed", final_test_seconds=seconds)
+            _json(output / "optimization.json", result["optimization"])
+        _json(output / "report.json", result)
+        _json(model_path / "report.json", result)
+        return result
+    finally:
+        if token is not None:
+            _EXECUTION_CONTEXT.reset(token)
 
 
 def run_comparison(config: dict, output_dir, progress=None) -> dict:

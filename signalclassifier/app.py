@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -38,6 +38,7 @@ from .telemetry import ResourceSummary, ResourceTelemetry
 from .surveillance import ScanController, build_scan_plan
 from .spectrum_stream import SpectrumHub
 from .generation import GenerationManager, catalogue as generator_catalogue
+from .campaigns import CampaignManager
 
 LOG = logging.getLogger(__name__)
 IDENTIFIER = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
@@ -179,6 +180,9 @@ class Runtime:
         self.scanner = ScanController(self.capture, on_window=self.analysis.finish_window)
         self.spectrum_stream = SpectrumHub(self.capture)
         self.generator = GenerationManager(data_dir, self.store)
+        self.campaigns = CampaignManager(data_dir)
+        self.campaign_status_instance = "api-" + uuid.uuid4().hex
+        self.campaign_status_sequence = 0
 
     def resource_sample(self, sample):
         with self.lock:
@@ -739,6 +743,7 @@ class Runtime:
 
     def close(self):
         self.closing = True
+        self.campaigns.close()
         self.generator.close()
         self.spectrum_stream.close()
         for event in self.cancel_events.values():
@@ -907,7 +912,12 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.get("/api/status")
     def status():
         generation = runtime.generator.status()
-        if generation.get("busy"):
+        campaign = runtime.campaigns.active()
+        if campaign:
+            base = campaign.get("base_counts", {})
+            recording_count = base.get("recordings")
+            label_count = base.get("labels")
+        elif generation.get("busy"):
             base = generation.get("base_counts", {})
             recording_count = base.get("recordings", 0)+generation.get("recordings_saved_count", 0)
             label_count = base.get("labels", 0)+generation.get("verified_recordings_count", 0)
@@ -920,10 +930,10 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
             "telemetry": runtime.telemetry.snapshot(),
             "counts": {"recordings": recording_count, "labels": label_count,
                        "experiments": runtime.store.count("experiment"), "models": runtime.store.count("model")},
-            "counts_scope": "snapshot_at_generator_start_plus_saved_generator_records" if generation.get("busy") else "current_catalogue",
+            "counts_scope": "campaign_inventory_snapshot" if campaign else "snapshot_at_generator_start_plus_saved_generator_records" if generation.get("busy") else "current_catalogue",
             "active_experiment": runtime.store.get("experiment", runtime.active_experiment) if runtime.active_experiment else None,
             "active_model": runtime.store.get("active_model", "main"),
-            "spectrum_stream": runtime.spectrum_stream.stats(), "generator": generation})
+            "spectrum_stream": runtime.spectrum_stream.stats(), "generator": generation, "campaign": campaign})
 
     @app.get("/api/generator/catalog")
     def generator_catalog():
@@ -1362,6 +1372,81 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     def experiments():
         return runtime.store.all("experiment")
 
+    @app.get("/api/campaigns")
+    def campaigns(request: Request):
+        try:
+            stream = runtime.campaigns.status_stream(str(request.base_url).rstrip("/"))
+        except (OSError, RuntimeError, ValueError):
+            stream = {"url": None, "snapshot_url": None, "schema_version": 1}
+        stream["fallback_url"] = "/api/campaigns/status"
+        return {**runtime.campaigns.summaries(), "status_stream": stream}
+
+    @app.get("/api/campaigns/status")
+    def campaigns_status():
+        from .campaigns import read_json
+        from .campaign_status import controller_age
+        runtime.campaign_status_sequence += 1
+        path = directory / "campaigns" / "status.json"
+        error, age = None, None
+        try:
+            snapshot = read_json(path, 65536)
+            age = max(0., time.time()-path.stat().st_mtime)
+            age = controller_age(snapshot, age)
+        except (OSError, ValueError):
+            snapshot = {"schema_version": 1, **runtime.campaigns.summaries()}
+            error = "Statusdienst nicht verfügbar; letzter lokaler Kurzstatus."
+        return {"schema_version": 1, "service_instance_id": runtime.campaign_status_instance,
+                "service_sequence": runtime.campaign_status_sequence, "service_heartbeat_at": utcnow(),
+                "service_pid": os.getpid(), "controller_snapshot_age_seconds": age,
+                "controller_snapshot_stale": age is None or age > 5 or error is not None,
+                "snapshot_error": error, "snapshot": snapshot, "fallback": True}
+
+    @app.post("/api/campaigns")
+    def start_campaign(payload: dict):
+        with runtime.lock:
+            with runtime.store.connect() as conn:
+                active = conn.execute("SELECT 1 FROM records WHERE kind='experiment' AND json_extract(payload,'$.status') IN ('queued','running','cancelling') LIMIT 1").fetchone()
+            if active:
+                raise HTTPException(409, "Ein manuelles Experiment läuft bereits; danach die Kampagne starten.")
+            return runtime.campaigns.start(payload, runtime.topologies())
+
+    @app.get("/api/campaigns/{identifier}")
+    def campaign_detail(identifier: str):
+        try:
+            return finite_json(runtime.campaigns.detail(identifier))
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Kampagne nicht gefunden") from exc
+
+    @app.post("/api/campaigns/{identifier}/cancel")
+    def cancel_campaign(identifier: str):
+        return runtime.campaigns.cancel(identifier)
+
+    @app.post("/api/campaigns/{identifier}/resume")
+    def resume_campaign(identifier: str):
+        with runtime.lock:
+            with runtime.store.connect() as conn:
+                active = conn.execute("SELECT 1 FROM records WHERE kind='experiment' AND json_extract(payload,'$.status') IN ('queued','running','cancelling') LIMIT 1").fetchone()
+            if active:
+                raise HTTPException(409, "Ein manuelles Experiment läuft bereits.")
+            return runtime.campaigns.resume(identifier)
+
+    @app.post("/api/campaigns/{identifier}/publish")
+    def publish_campaign(identifier: str):
+        return runtime.campaigns.publish(identifier)
+
+    @app.get("/api/campaigns/{identifier}/paper-bundle")
+    def campaign_paper_bundle(identifier: str):
+        try:
+            files = runtime.campaigns.paper_files(identifier)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Paper-Paket noch nicht verfügbar") from exc
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, value in files.items():
+                archive.writestr(name, value)
+        return Response(buffer.getvalue(), media_type="application/zip",
+                        headers={"Content-Disposition": f'attachment; filename="campaign-{identifier}-paper.zip"'})
+
     @app.post("/api/experiments/validate")
     def validate_dataset(payload: dict):
         try:
@@ -1390,6 +1475,8 @@ def create_app(data_dir: str | Path | None = None) -> FastAPI:
     @app.post("/api/experiments")
     def start_experiment(payload: dict):
         with runtime.lock:
+            if runtime.campaigns.active():
+                raise HTTPException(409, "Die Automatik-Kampagne verwendet die Experimentressourcen.")
             config = validate_experiment(payload, runtime)
             readiness = ml.dataset_readiness(config)
             if not readiness["ready"]:

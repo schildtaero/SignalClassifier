@@ -38,6 +38,8 @@ const source = original.replace(
   generatorSchemeKind, generatorFacets, generatorVisibleSchemes, generatorSelectionWithAdditions,
   generatorValueList, generatorConfig, generatorEffectiveGains, generatorCaseSummary, generatorStartPayload,
   generatorBusy, generatorNeedsAttention, generatorStatusLabel, generatorReferenceStatus, recordingMeta,
+  campaignConfig, campaignStatusLabel, campaignActive, campaignTerminal, campaignEta, campaignSummary, mergeCampaignSummaries,
+  campaignStatusFrame, campaignFreshness, campaignServiceURL, campaignAPIFallbackURL, campaignSnapshotTarget, campaignDetailData, campaignFinalTestValue,
   generatorRejectedModes, generatorPruneRejected, useAllRecordingsFlag, normalizeTrainingPlanSettings, trainingSamplingSummary
 };`,
 );
@@ -2131,6 +2133,272 @@ assert.equal(
 );
 assert.equal(f.generatorStatusLabel("interrupted"), "Unterbrochen");
 
+// Automatic campaign status is deliberately small; contact is independent of
+// controller freshness and unchanged scientific progress.
+const automaticDefaults = f.campaignConfig({});
+assert.equal(automaticDefaults.allow_same_session, true);
+assert.equal(automaticDefaults.optimization_top_k, 10);
+assert.equal(automaticDefaults.optimization_trials, 30);
+assert.equal(automaticDefaults.github_publication.enabled, true);
+assert.equal(automaticDefaults.seed, 42);
+assert.deepEqual(
+  Array.from(automaticDefaults.segment_lengths),
+  [512, 1024, 2048, 4096],
+);
+assert.equal(
+  f.normalizeGithubPublication(undefined).enabled,
+  false,
+  "Campaign defaults never change ordinary experiment publication opt-in",
+);
+for (const mutation of [
+  { allow_same_session: "true" },
+  { optimization_top_k: 11 },
+  { optimization_trials: 51 },
+  { device: "unavailable" },
+  { segment_lengths: [128] },
+  { segment_lengths: Array(9).fill(512) },
+  { segment_lengths: ["512"] },
+])
+  assert.throws(() => f.campaignConfig(mutation));
+assert.equal(
+  f.campaignConfig({
+    allow_same_session: false,
+    github_publication: { enabled: false },
+  }).github_publication.enabled,
+  false,
+);
+assert.equal(
+  f.campaignEta({ available: false, lower_seconds: 10, upper_seconds: 20 })
+    .available,
+  false,
+);
+assert.equal(
+  f.campaignEta({ available: true, lower_seconds: 20, upper_seconds: 10 })
+    .available,
+  false,
+);
+assert.equal(
+  f.campaignEta({
+    available: true,
+    lower_seconds: 10,
+    upper_seconds: 20,
+    basis: "measured phases",
+  }).available,
+  true,
+);
+assert.equal(
+  f.campaignEta({ available: true, lower_seconds: null, upper_seconds: 20 })
+    .available,
+  false,
+);
+assert.equal(f.campaignActive({ status: "running" }), true);
+assert.equal(f.campaignTerminal({ status: "completed_with_warnings" }), true);
+const thin = f.campaignSummary({
+  id: "one",
+  status: "running",
+  counts: { planned: 5 },
+  report: { huge: true },
+  model_results: [1, 2],
+  token: "private",
+});
+assert.equal(Object.hasOwn(thin, "report"), false);
+assert.equal(Object.hasOwn(thin, "token"), false);
+assert.equal(Object.hasOwn(thin, "model_results"), false);
+const mergedCampaigns = f.mergeCampaignSummaries(
+  [thin],
+  [{ id: "one", publication: { status: "publishing" } }],
+);
+assert.equal(
+  mergedCampaigns[0].status,
+  "running",
+  "Partial publication responses preserve current run state",
+);
+assert.equal(mergedCampaigns[0].counts.planned, 5);
+assert.equal(
+  f.mergeCampaignSummaries([thin], [{ id: "one", status: "queued" }], true)[0]
+    .status,
+  "running",
+  "Late REST discovery cannot overwrite a newer stream summary",
+);
+const campaignFrame = {
+  schema_version: 1,
+  service_instance_id: "service-A",
+  service_sequence: 2,
+  service_heartbeat_at: "2026-12-01T10:00:02Z",
+  controller_snapshot_age_seconds: 1,
+  controller_snapshot_stale: false,
+  snapshot: { campaigns: [thin], last_progress_at: "2026-12-01T09:00:00Z" },
+};
+assert.equal(
+  f.campaignStatusFrame(campaignFrame, "service-A", 1),
+  campaignFrame,
+);
+assert.equal(f.campaignStatusFrame(campaignFrame, "service-A", 2), null);
+assert.equal(f.campaignStatusFrame(campaignFrame, "service-A", 3), null);
+assert.equal(
+  f.campaignStatusFrame(
+    { ...campaignFrame, service_instance_id: "service-B", service_sequence: 0 },
+    "service-A",
+    100,
+  ).service_sequence,
+  0,
+  "A new service instance can reset the sequence",
+);
+assert.equal(
+  f.campaignStatusFrame(
+    { ...campaignFrame, snapshot: { report: {} } },
+    null,
+    null,
+  ),
+  null,
+);
+const liveCampaignFreshness = f.campaignFreshness(
+  {
+    connected: true,
+    lastContactMs: 99000,
+    snapshotAge: 1,
+    controllerStale: false,
+  },
+  100000,
+);
+assert.equal(liveCampaignFreshness.stale, false);
+assert.equal(liveCampaignFreshness.contactAge, 1);
+assert.equal(
+  f.campaignFreshness(
+    {
+      connected: true,
+      lastContactMs: 99000,
+      snapshotAge: 50,
+      controllerStale: true,
+    },
+    100000,
+  ).reachable,
+  true,
+);
+assert.equal(
+  f.campaignFreshness(
+    {
+      connected: true,
+      lastContactMs: 99000,
+      snapshotAge: 50,
+      controllerStale: true,
+    },
+    100000,
+  ).stale,
+  true,
+  "Live service heartbeats do not make a frozen controller current",
+);
+assert.equal(
+  f.campaignFreshness(
+    {
+      connected: true,
+      lastContactMs: 90000,
+      snapshotAge: 1,
+      controllerStale: false,
+    },
+    100000,
+  ).reachable,
+  false,
+  "Old contact does not imply a running controller",
+);
+assert.equal(
+  f.campaignFreshness(
+    { connected: false, lastContactMs: null, controllerStale: true },
+    100000,
+  ).contactAge,
+  null,
+);
+assert.equal(f.campaignServiceURL("javascript:alert(1)"), null);
+assert.equal(
+  f.campaignServiceURL("http://user:password@localhost/status"),
+  null,
+);
+assert.equal(
+  f.campaignServiceURL("http://127.0.0.1:1234/events?token=read-only"),
+  "http://127.0.0.1:1234/events?token=read-only",
+);
+
+const campaignDetails = f.campaignDetailData({
+  plan: { profiles: [{ id: "p" }], exclusions: [{ recording_id: "short" }] },
+  failures: [{ topology_id: "failed" }],
+  model_results: [{ phase: "final_test" }],
+  rankings_by_profile: { p: { score: ["lda"] } },
+});
+assert.equal(campaignDetails.profiles.length, 1);
+assert.equal(campaignDetails.exclusions.length, 2);
+assert.equal(campaignDetails.results.length, 1);
+assert.equal(campaignDetails.rankings.p.score[0], "lda");
+assert.equal(
+  f.campaignFinalTestValue(
+    { phase: "baseline", metrics: { balanced_accuracy: 0.99 } },
+    "balanced_accuracy",
+  ),
+  null,
+  "Candidate metrics are not relabelled as a final test",
+);
+assert.equal(
+  f.campaignFinalTestValue(
+    { phase: "final_test", metrics: { balanced_accuracy: 0.8 } },
+    "balanced_accuracy",
+  ),
+  0.8,
+);
+
+assert.equal(
+  f.campaignAPIFallbackURL("/api/campaigns/status", "https://lab.example/"),
+  "https://lab.example/api/campaigns/status",
+);
+assert.equal(
+  f.campaignAPIFallbackURL(
+    "http://other.example/status",
+    "https://lab.example/",
+  ),
+  null,
+  "API fallback never crosses origins or downgrades HTTPS",
+);
+assert.equal(
+  f.campaignAPIFallbackURL("javascript:alert(1)", "https://lab.example/"),
+  null,
+);
+assert.equal(
+  f.campaignSnapshotTarget({ snapshotURL: "direct", apiFallbackURL: "api" }, 1)
+    .url,
+  "direct",
+);
+assert.equal(
+  f.campaignSnapshotTarget(
+    {
+      snapshotURL: "direct",
+      apiFallbackURL: "api",
+      snapshotFailed: true,
+      snapshotRetryAt: 100,
+    },
+    1,
+  ).api,
+  true,
+);
+assert.equal(
+  f.campaignSnapshotTarget(
+    {
+      snapshotURL: "direct",
+      apiFallbackURL: "api",
+      snapshotFailed: true,
+      snapshotRetryAt: 100,
+    },
+    100,
+  ).api,
+  false,
+  "Independent JSON source is retried after the cooldown",
+);
+assert.throws(() => f.campaignConfig({ allow_same_session: null }), /boolesch/);
+
+assert.equal(
+  f.campaignAPIFallbackURL("/api/campaigns/archive-id", "https://lab.example/"),
+  null,
+  "Malformed discovery must not turn a report endpoint into a polling source",
+);
+assert.throws(() => f.campaignConfig({ github_publication: null }));
+
 const staticHTML = fs.readFileSync(
   path.join(__dirname, "..", "signalclassifier", "static", "index.html"),
   "utf8",
@@ -2141,6 +2409,13 @@ assert.match(
   "Multi-signal rows require a real table body",
 );
 for (const id of [
+  "view-automatik",
+  "campaign-form",
+  "campaign-start",
+  "campaign-list",
+  "campaign-detail",
+  "campaign-github-enabled",
+  "campaign-stream-state",
   "view-generator",
   "generator-form",
   "generator-plan-content",

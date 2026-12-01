@@ -1,0 +1,42 @@
+# Automatische Vergleichskampagnen
+
+Im Tab **Automatik** startet **Automatik-Kampagne starten** die Prüfung der gesamten Aufnahmebibliothek. Die Anwendung nimmt bestätigte manuelle Labels und gekennzeichnete Generatorreferenzen auf; unbestätigte Vorschläge werden nicht automatisch bestätigt. Die Registry umfasst mitgelieferte und gespeicherte eigene Topologien. Eine Topologie beschreibt den Aufbau eines Netzes; trainierte Gewichte werden anschließend separat gespeichert.
+
+## Vorgaben und Ablauf
+
+Die Voreinstellung erlaubt unterschiedliche ursprüngliche Aufnahmen derselben Sitzung, entsprechend der erteilten Zustimmung. Dieselbe Aufnahme, ihre Ableitungen, exakte Dateikopien und Varianten derselben bekannten Nutzdaten bleiben gemeinsam gruppiert. Die eingeschränkte Unabhängigkeit einer gemeinsamen Sitzung wird im Bericht ausgewiesen. Für einen strengeren Vergleich kann diese Zustimmung ausgeschaltet werden.
+
+1. **Bibliothek erfassen:** Labels, Metadaten, Dateihashes, Länge und Herkunft werden festgehalten. Ganze IQ-Dateien können für die Duplikat- und Fingerprintprüfung gelesen werden; IQ steht für In-Phase und Quadratur, die beiden Komponenten des komplexen Funksignals. Diese Byteprüfung ist keine Nutzung von Testmerkmalen zur Modellwahl.
+2. **Auswertbare Profile planen:** Klassen brauchen mindestens drei getrennte Herkunftsgruppen und eine tatsächlich vollständige Aufteilung auf Training, Validierung und Test. Labelachsen wie Modulation und Protokoll sowie Generatorreferenzen und manuelle Quellen erhalten passende getrennte Vergleiche. Feste OnAir-Demovorlagen und Kontrollsignale erzeugen durch Wiederholung keine neuen Nutzdatenkohorten. Nicht auswertbare Dateien/Klassen erscheinen mit Gründen in der Warnliste.
+3. **Alle verfügbaren Topologien vergleichen:** Jedes passende Netz erhält eine Basiskonfiguration. Sämtliche Modelle einer Vergleichsgruppe verwenden dieselben vorab festgelegten Quelldateien, Herkunftssplits und IQ-Fenster. Kurze Dateien dominieren nicht die Segmentlänge aller langen Aufnahmen; nötigenfalls entstehen getrennte Längenprofile. Unterschiedliche Profile erhalten getrennte Ranglisten.
+4. **Die besten zehn optimieren:** Die Auswahl erfolgt je Vergleichsgruppe anhand der Validierungsdaten. Standard sind 30 zufällig vorgeschlagene, eindeutige Hyperparameterkombinationen je ausgewählter Topologie; ein kleinerer endlicher Suchraum kann früher ausgeschöpft sein. Variiert werden passende Segmentlängen, Lernrate, Batchgröße und Epochenzahl. Jeder Versuch ist ein eigener überwachter Job. Ein fehlgeschlagener Versuch stoppt die übrigen nicht. Eine bessere Baseline bleibt erhalten, wenn die Suche sie nicht verbessert.
+5. **Auswahl festschreiben und abschließend testen:** Erst nach Abschluss der Kandidatenauswahl wird der Test durchgeführt. Die Auswahl und Rangfolge stammen weiterhin aus der Validierung. Die getrennten Testzahlen dienen der abschließenden Beurteilung und wählen nicht rückwirkend ein anderes Modell aus. Erfolgreich registrierte Modelle stehen unter **Modelle** für spätere Liveprüfungen bereit.
+6. **Paper-Daten sichern und veröffentlichen:** Ergebnisse, vollständige Versuchsstruktur, Quoten, Konfigurationen, Topologien, Validierungs-/Testmetriken, gemessene Laufzeiten, Hardwarekontext, Ausschlüsse und Fehlschläge werden gespeichert. Die in diesem Modus voreingeschaltete GitHub-Veröffentlichung ist sichtbar abschaltbar. Sie verwendet den vorhandenen privaten Zugang und den ausgewählten Ergebnisbranch. Es werden weder IQ-Dateien noch Modellgewichte, Zugangsdaten, rohe Logs oder private Pfade hochgeladen.
+
+Der Score behält die Gewichte 45 % Genauigkeit, 35 % Robustheit, 15 % Echtzeitfähigkeit und 5 % Trainingskosten. Volle Echtzeitpunkte werden ab fünffacher Echtzeitgeschwindigkeit erreicht. Tatsächlich gemessene CPU-Laufzeiten und der Hardwarekontext bleiben erhalten; ein Workstation-Ergebnis ist keine Messung auf dem Laptop. Die ausgewertete Robustheitsmatrix beschreibt die gespeicherten Softwarestörungen, keinen unabhängigen Funkkanalnachweis.
+
+## Hintergrundstatus, Restzeit und Fehler
+
+Der Controller und seine Rechenworker laufen unabhängig vom geöffneten Browser. Ein zusätzlicher kleiner Statusprozess lädt keine IQ-Daten, Modelle oder vollständigen Berichte. Er sendet pro Sekunde den neuesten begrenzten Kurzstatus; langsame Browser erzeugen keinen Rückstau. Dienstkontakt, Alter des Controller-Snapshots und letzter fachlicher Fortschritt werden getrennt angezeigt. Ein Lebenszeichen allein beweist keinen Trainingsfortschritt.
+
+Zu Beginn bleibt die Gesamt-Restzeit unbekannt. Nach der Basismessung entsteht eine Zeitspanne aus den Laufzeiten derselben Topologie und desselben Datenprofils. Noch nicht gemessene Optimierungs- oder Testkosten sind ausdrücklich als Näherung bezeichnet. Laufende Last, Parallelisierung und Phasenbarrieren beeinflussen die Schätzung; sie ist keine Endzeitgarantie. Modellregistrierung und Veröffentlichung können zusätzlich dauern.
+
+Es gibt **kein Gesamtzeitlimit**. Wenn ein Schritt keinen fachlichen Fortschritt mehr zeigt, wartet der Wächter mindestens zwei Stunden oder das Vierfache der beim Start erwarteten Schrittdauer. Explizite verwaltete Wartezeiten auf Rechen-/Benchmark-Sperren werden separat erfasst. Danach wird der betroffene Job beendet und mit anderen unabhängigen Jobs fortgefahren. Explizite Fehler wie fehlende Dateien, ungültige Zahlen oder ein abgewiesener GitHub-Zugang werden unmittelbar protokolliert; der Wächter ist keine künstliche Wartepflicht nach bereits bestätigten Fehlern.
+
+Ist der separate lokale Statusport beispielsweise über eine entfernte Verbindung nicht erreichbar, verwendet die Oberfläche einen gekennzeichneten kleinen API-Ersatzpfad. Dieser Ersatz läuft im Hauptprozess und besitzt deshalb nicht dieselbe Unabhängigkeit. Veraltete Werte werden sichtbar als veraltet behandelt.
+
+## Unterbrechen und wiederaufnehmen
+
+**Abbrechen** stoppt die Kampagne; fertige Dateien bleiben erhalten. Ein Windows-/WSL-Neustart beendet die Prozesse. Beim nächsten Start werden unterbrochene Läufe erkannt und können ausdrücklich fortgesetzt werden. Abgeschlossene Jobs werden anhand ihrer Fingerprints wiederverwendet; ein unvollständiger Job startet in einem neuen Versuchspfad, sodass frühere Teilberichte erhalten bleiben.
+
+Die gemeinsame Betriebssystemsperre verhindert doppelte Controller für dieselbe Bibliothek. Ein noch lebender Controller nach einem App-Absturz wird erkannt. Verwaiste Rechenworker werden nur über nachgewiesene Herkunft, Sitzung und eine individuelle Controllerkennung bereinigt, nicht allein anhand einer möglicherweise wiederverwendeten Prozessnummer.
+
+Veränderte Quellen, Labels oder Backendsoftware verhindern eine stille Wiederaufnahme mit anderen Versuchsbedingungen. In diesem Fall eine neue Kampagne starten. Das Schließen des Browsers beendet den Hintergrundlauf nicht; das Beenden des Backenddienstes kann ihn abbrechen. Bei einem blockierenden nativen Aufruf kann der Abbruch eine kurze Beendigungsfrist benötigen.
+
+## Speicherorte und Aussagegrenzen
+
+Standardmäßig liegt alles unter `~/.signalclassifier/campaigns/<Kampagnen-ID>/`: Anforderung, eingefrorenes Inventar, Pläne, Jobs mit getrennten Versuchspfaden, festgeschriebene Auswahl, Zusammenfassung und Paper-Paket. Registrierte Modelle liegen zusätzlich unter `~/.signalclassifier/models/`. Mit `--data-dir` oder `SIGNALCLASSIFIER_DATA` gilt das dort gewählte Wurzelverzeichnis.
+
+Große Bestände werden in begrenzte Klassen-/Datei-/Längenprofile aufgeteilt. Die vorhandenen Grenzen je Modellversuch bleiben erhalten: höchstens 64 Klassen, 1000 Dateien, 4096 Segmente je Split und begrenzte IQ-Fenster im Arbeitsspeicher. Gemeinsame Referenzaufnahmen zwischen Teilprofilen sind gekennzeichnet. Dies ist eine ausgewiesene Stichprobe des gesamten Bestands und keine Behauptung, alle Rohmesswerte verarbeitet zu haben.
+
+Der öffentliche Export hat explizite Größen- und Mengenlimits und meldet ausgelassene Einträge beziehungsweise einen Paketfehler. Ein Uploadfehler verwirft keine gültigen Trainings-/Testergebnisse. Das verfügbare lokale Paper-Paket kann heruntergeladen und die Veröffentlichung erneut versucht werden. Fehlende GitHub-Zugangsdaten werden über `./configure_github.sh` eingerichtet. Quelle, erwartete Generatorlabels und gemessene Empfangseigenschaften bleiben unterschieden; eine hohe Klassifikationsgüte auf Labordaten beweist keine Übertragbarkeit auf unbekannte reale Sender.
